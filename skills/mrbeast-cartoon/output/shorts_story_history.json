@@ -1,16 +1,16 @@
 {
   "version": 1,
-  "updated_at": "2026-12-24T00:50:01",
+  "updated_at": "2026-12-24T01:15:41",
   "platforms": {
     "youtube": {
       "recent_spines": [
-        "maze_fake_exit",
         "vault_button_split",
-        "vault_key_switch"
+        "vault_key_switch",
+        "locked_room_last_out"
       ],
-      "last_spine": "vault_key_switch",
-      "last_run_id": "day1_20261224_005000",
-      "updated_at": "2026-12-24T00:50:01",
+      "last_spine": "locked_room_last_out",
+      "last_run_id": "day1_20261224_011540",
+      "updated_at": "2026-12-24T01:15:41",
       "seeded_from_package": "/root/kai-assistant/skills/mrbeast-cartoon/output/packages/day3_20261219_044503/manifest.json",
       "last_day": 1,
       "last_cycle": 1
@@ -272,6 +272,21 @@
         "locked_room_last_out",
         "maze_fake_exit",
         "vault_button_split"
+      ]
+    },
+    {
+      "at": "2026-12-24T01:15:41",
+      "run_id": "day1_20261224_011540",
+      "platform": "youtube",
+      "day": 1,
+      "cycle": 1,
+      "spine": "locked_room_last_out",
+      "base_index": 2,
+      "selected_index": 0,
+      "recent_before": [
+        "maze_fake_exit",
+        "vault_button_split",
+        "vault_key_switch"
       ]
     }
   ]
