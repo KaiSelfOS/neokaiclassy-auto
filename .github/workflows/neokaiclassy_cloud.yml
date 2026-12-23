@@ -43,6 +43,7 @@ jobs:
       TZ: Asia/Kolkata
       DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
       PYTHONPATH: ${{ github.workspace }}/skills/mrbeast-cartoon/scripts
+      LEMO_ANGLE: swiftshader
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -55,6 +56,11 @@ jobs:
           python-version: "3.11"
           cache: "pip"
 
+      - name: Setup Node (for lemo-opuscar canvas renderer)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
       - name: Install system deps (FFmpeg + fonts + fonts.conf)
         run: |
           sudo apt-get update
@@ -66,6 +72,13 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install numpy scipy soundfile pillow edge-tts google-api-python-client google-auth-oauthlib google-auth-httplib2
+
+      - name: Install lemo-opuscar deps + Playwright Chromium
+        working-directory: skills/lemo-opuscar
+        run: |
+          set -euo pipefail
+          npm ci || npm install
+          npx playwright-core install chromium --with-deps
 
       - name: Restore YouTube auth from GitHub Secrets (never committed)
         shell: bash
@@ -214,6 +227,7 @@ jobs:
       TZ: Asia/Kolkata
       DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
       PYTHONPATH: ${{ github.workspace }}/skills/mrbeast-cartoon/scripts
+      LEMO_ANGLE: swiftshader
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -248,6 +262,13 @@ jobs:
             cd skills/mrbeast-cartoon/remotion
             npm ci || npm install
           fi
+
+      - name: Install lemo-opuscar deps + Playwright Chromium
+        working-directory: skills/lemo-opuscar
+        run: |
+          set -euo pipefail
+          npm ci || npm install
+          npx playwright-core install chromium --with-deps
 
       - name: Restore YouTube auth from GitHub Secrets (never committed)
         shell: bash
