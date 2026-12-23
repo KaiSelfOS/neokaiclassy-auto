@@ -767,8 +767,10 @@ def ensure_all_moods(auto_source: bool = True, refetch_mood: str | None = None, 
             refetch=(refetch_mood == mood), log_fn=log_fn,
         )
     enforce_cache_cap(CACHE_CAP_MB, protect=[BGM_DIR / m / f"{m}.mp3" for m in MOODS], log_fn=log_fn)
-    _log(f"tracks ready: {', '.join(f'{m}={Path(tracks[m]['path']).name}' for m in MOODS)} | "
-         f"cache {cache_total_mb():.1f} MB", log_fn)
+    track_names = ", ".join(
+        "{}={}".format(m, Path(tracks[m]["path"]).name) for m in MOODS
+    )
+    _log(f"tracks ready: {track_names} | cache {cache_total_mb():.1f} MB", log_fn)
     return tracks
 
 
