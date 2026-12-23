@@ -124,6 +124,10 @@ def choose_scene_beats(
         eligible = beats
     used_starts: set[float] = set()
     out: list[dict] = []
+    # Short/fallback sources (e.g. a 20s quality-test clip) may only contain 3-4
+    # animated beats. Cycle through them cleanly instead of failing when a 35s
+    # Short needs ~9 comfortable 3-4s scene holds.
+    cycling_pool = [b for b in eligible if b["kind"] != "card"] or list(eligible) or list(beats)
 
     for i in range(n_scenes):
         pos = (i + 0.5) / max(1, n_scenes)
@@ -154,12 +158,22 @@ def choose_scene_beats(
         if chosen is None:
             # Deterministic fallback: evenly spaced unused animated beat nearest target.
             target = pos * max(b["start"] for b in eligible)
-            pool = [b for b in eligible if b["start"] not in used_starts and b["kind"] != "card"]
-            if not pool:
-                pool = [b for b in eligible if b["start"] not in used_starts]
-            if not pool:
-                raise ShortsRenderError(f"not enough distinct animated beats for {n_scenes} scenes")
-            chosen = min(pool, key=lambda b: abs(b["start"] - target))
+            unused = [b for b in cycling_pool if b["start"] not in used_starts]
+            if unused:
+                chosen = min(unused, key=lambda b: abs(b["start"] - target))
+            else:
+                # All available beats used: cycle them, avoiding an immediate repeat
+                # of the previous scene whenever the pool has >1 beat.
+                ordered = sorted(cycling_pool, key=lambda b: abs(b["start"] - target))
+                prev_start = out[-1]["start"] if out else None
+                if len(ordered) > 1 and prev_start is not None:
+                    non_adjacent = [b for b in ordered if b["start"] != prev_start]
+                    if non_adjacent:
+                        ordered = non_adjacent
+                chosen = ordered[i % len(ordered)]
+                if i == len(set(b["start"] for b in cycling_pool)):
+                    log(f"short source: cycling {len(cycling_pool)} animated beats "
+                        f"to cover {n_scenes} comfortable scenes")
         used_starts.add(chosen["start"])
         rec = dict(chosen)
         rec["role"] = role
