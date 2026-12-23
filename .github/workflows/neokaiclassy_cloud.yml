@@ -190,47 +190,49 @@ jobs:
           python3 scripts/auto_publish_cleanup.py --dry-run --platforms youtube
 
       - name: Commit updated Shorts story history (prevents repeats)
-        if: always()
+        # Dry runs must never mutate the repo's story rotation or push commits.
+        if: always() && env.DRY_RUN != 'true'
         shell: bash
         run: |
           set -euo pipefail
           export GIT_EDITOR=true
+          HISTORY="skills/mrbeast-cartoon/output/shorts_story_history.json"
+          SAVED="${RUNNER_TEMP:-/tmp}/shorts_story_history.json"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          BRANCH="${GITHUB_REF_NAME}"
-          HISTORY="skills/mrbeast-cartoon/output/shorts_story_history.json"
-          git add "$HISTORY" || true
-          if git diff --cached --quiet; then
-            echo "No story-history changes to commit."
+
+          # Preserve this run's generated story history before syncing git state.
+          if [ -f "$HISTORY" ]; then
+            cp "$HISTORY" "$SAVED"
+          else
+            echo "No story history file found; skipping."
             exit 0
           fi
-          git commit -m "chore(shorts): update story history [skip ci]"
-          # Another run / bot commit may have advanced main while this job ran:
-          # rebase onto latest origin/main before pushing (fixes non-fast-forward reject).
+
+          # Never rebase: merge with origin/main using -X theirs so conflicting
+          # hunks are auto-resolved instead of failing the workflow. This run's
+          # generated history is re-applied cleanly on top of the merged tree.
           for attempt in 1 2 3; do
-            echo "Story-history push attempt $attempt (branch: $BRANCH)"
-            git fetch origin "$BRANCH"
-            if git pull --rebase origin "$BRANCH"; then
-              if git push origin "HEAD:${BRANCH}"; then
-                echo "Story history pushed OK"
-                exit 0
-              fi
-              echo "::warning::Push rejected on attempt $attempt; retrying after rebase"
-              continue
+            echo "Story-history sync attempt $attempt"
+            git fetch origin main
+            git checkout -- .
+            if ! git pull -X theirs --no-edit origin main; then
+              echo "::warning::Merge conflict on attempt $attempt; retrying from origin/main"
+              git merge --abort || true
+              git reset --hard origin/main
             fi
-            # Conflict on the history file: prefer this run's freshly generated history.
-            if git diff --name-only --diff-filter=U | grep -qF "$HISTORY"; then
-              git checkout --theirs -- "$HISTORY"
-              git add "$HISTORY"
-              if git rebase --continue && git push origin "HEAD:${BRANCH}"; then
-                echo "Story history pushed OK (conflict resolved)"
-                exit 0
-              fi
-              git rebase --abort || true
-            else
-              echo "::warning::Unexpected rebase conflict"
-              git rebase --abort || true
+            git checkout -- .
+            cp "$SAVED" "$HISTORY"
+            git add "$HISTORY"
+            if ! git diff --cached --quiet; then
+              git commit -m "chore(shorts): update story history [skip ci]"
             fi
+            if git push origin "HEAD:main"; then
+              echo "Story history pushed OK"
+              exit 0
+            fi
+            echo "::warning::Push rejected on attempt $attempt; syncing with origin/main again"
+            git reset --hard origin/main
           done
           echo "::error::Failed to push story history after 3 attempts"
           exit 1
