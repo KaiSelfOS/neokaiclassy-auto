@@ -1,42 +1,42 @@
 {
   "version": 1,
-  "updated_at": "2026-12-24T02:19:04",
+  "updated_at": "2026-12-24T05:20:33",
   "platforms": {
     "youtube": {
       "recent_spines": [
-        "vault_key_switch",
         "locked_room_last_out",
-        "maze_fake_exit"
+        "maze_fake_exit",
+        "vault_button_split"
       ],
-      "last_spine": "maze_fake_exit",
-      "last_run_id": "day1_20261224_021757",
-      "updated_at": "2026-12-24T02:17:58",
+      "last_spine": "vault_button_split",
+      "last_run_id": "day1_20261224_051932",
+      "updated_at": "2026-12-24T05:19:33",
       "seeded_from_package": "/root/kai-assistant/skills/mrbeast-cartoon/output/packages/day3_20261219_044503/manifest.json",
       "last_day": 1,
       "last_cycle": 1
     },
     "instagram": {
       "recent_spines": [
-        "vault_button_split",
         "vault_key_switch",
-        "locked_room_last_out"
+        "locked_room_last_out",
+        "maze_fake_exit"
       ],
-      "last_spine": "locked_room_last_out",
-      "last_run_id": "day1_20261224_021757",
-      "updated_at": "2026-12-24T02:18:30",
+      "last_spine": "maze_fake_exit",
+      "last_run_id": "day1_20261224_051932",
+      "updated_at": "2026-12-24T05:20:04",
       "seeded_from_package": "/root/kai-assistant/skills/mrbeast-cartoon/output/packages/day3_20261219_044503/manifest.json",
       "last_day": 1,
       "last_cycle": 1
     },
     "facebook": {
       "recent_spines": [
-        "vault_key_switch",
         "locked_room_last_out",
-        "maze_fake_exit"
+        "maze_fake_exit",
+        "vault_button_split"
       ],
-      "last_spine": "maze_fake_exit",
-      "last_run_id": "day1_20261224_021757",
-      "updated_at": "2026-12-24T02:19:04",
+      "last_spine": "vault_button_split",
+      "last_run_id": "day1_20261224_051932",
+      "updated_at": "2026-12-24T05:20:33",
       "seeded_from_package": "/root/kai-assistant/skills/mrbeast-cartoon/output/packages/day3_20261219_044503/manifest.json",
       "last_day": 1,
       "last_cycle": 1
@@ -332,6 +332,51 @@
         "vault_button_split",
         "vault_key_switch",
         "locked_room_last_out"
+      ]
+    },
+    {
+      "at": "2026-12-24T05:19:33",
+      "run_id": "day1_20261224_051932",
+      "platform": "youtube",
+      "day": 1,
+      "cycle": 1,
+      "spine": "vault_button_split",
+      "base_index": 2,
+      "selected_index": 2,
+      "recent_before": [
+        "vault_key_switch",
+        "locked_room_last_out",
+        "maze_fake_exit"
+      ]
+    },
+    {
+      "at": "2026-12-24T05:20:04",
+      "run_id": "day1_20261224_051932",
+      "platform": "instagram",
+      "day": 1,
+      "cycle": 1,
+      "spine": "maze_fake_exit",
+      "base_index": 3,
+      "selected_index": 1,
+      "recent_before": [
+        "vault_button_split",
+        "vault_key_switch",
+        "locked_room_last_out"
+      ]
+    },
+    {
+      "at": "2026-12-24T05:20:33",
+      "run_id": "day1_20261224_051932",
+      "platform": "facebook",
+      "day": 1,
+      "cycle": 1,
+      "spine": "vault_button_split",
+      "base_index": 0,
+      "selected_index": 2,
+      "recent_before": [
+        "vault_key_switch",
+        "locked_room_last_out",
+        "maze_fake_exit"
       ]
     }
   ]
