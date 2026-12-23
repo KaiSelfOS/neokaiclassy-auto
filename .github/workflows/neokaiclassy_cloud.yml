@@ -42,6 +42,7 @@ jobs:
       PYTHONUNBUFFERED: "1"
       TZ: Asia/Kolkata
       DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+      PYTHONPATH: ${{ github.workspace }}/skills/mrbeast-cartoon/scripts
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -97,10 +98,14 @@ jobs:
 
       - name: Verify YouTube token (refresh + channel check)
         working-directory: skills/mrbeast-cartoon
+        env:
+          PYTHONPATH: ${{ github.workspace }}/skills/mrbeast-cartoon/scripts
         run: |
           python3 - <<'PY'
-          import youtube_auth as ya, json
+          import sys, json
           from pathlib import Path
+          sys.path.insert(0, str(Path.cwd() / 'scripts'))
+          import youtube_auth as ya
           creds = ya.ensure_credentials(Path('auth/youtube_token.json'), scopes=list(ya.SCOPES), client_secret_file=Path('auth/client_secret.json'), save=True, force_refresh=True)
           info = ya.fetch_channel_info(creds)
           print(json.dumps(info, indent=2, ensure_ascii=False))
@@ -113,6 +118,8 @@ jobs:
 
       - name: Build Shorts package (config-driven, 1.0x, -14 LUFS, BT.709)
         working-directory: skills/mrbeast-cartoon
+        env:
+          PYTHONPATH: ${{ github.workspace }}/skills/mrbeast-cartoon/scripts
         run: |
           set -euo pipefail
           # Pick a source video: prefer a small existing render/test; fall back to generating a quality test.
@@ -143,12 +150,16 @@ jobs:
       - name: Upload Shorts to YouTube (skipped when dry_run=true)
         if: env.DRY_RUN != 'true'
         working-directory: skills/mrbeast-cartoon
+        env:
+          PYTHONPATH: ${{ github.workspace }}/skills/mrbeast-cartoon/scripts
         run: |
           python3 scripts/auto_publish_cleanup.py --platforms youtube
 
       - name: Dry-run publish plan (no upload, no deletion)
         if: env.DRY_RUN == 'true'
         working-directory: skills/mrbeast-cartoon
+        env:
+          PYTHONPATH: ${{ github.workspace }}/skills/mrbeast-cartoon/scripts
         run: |
           python3 scripts/auto_publish_cleanup.py --dry-run --platforms youtube
 
@@ -193,6 +204,7 @@ jobs:
       PYTHONUNBUFFERED: "1"
       TZ: Asia/Kolkata
       DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+      PYTHONPATH: ${{ github.workspace }}/skills/mrbeast-cartoon/scripts
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -258,12 +270,16 @@ jobs:
       - name: Auth check / dry-run (no render, no upload, no deletion)
         if: env.DRY_RUN == 'true'
         working-directory: skills/mrbeast-cartoon
+        env:
+          PYTHONPATH: ${{ github.workspace }}/skills/mrbeast-cartoon/scripts
         run: |
           python3 scripts/longform_cron.py --dry-run
 
       - name: Run long-form pipeline (render + upload + verify + cleanup)
         if: env.DRY_RUN != 'true'
         working-directory: skills/mrbeast-cartoon
+        env:
+          PYTHONPATH: ${{ github.workspace }}/skills/mrbeast-cartoon/scripts
         run: |
           python3 scripts/longform_cron.py --min-free-mb 1500
 
