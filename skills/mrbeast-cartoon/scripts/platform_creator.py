@@ -499,6 +499,13 @@ def render_platform_soul_clip(source_path: Path, platform: str, out_path: Path, 
                               crf: int = 24, min_free_mb: float = 300.0,
                               run_id: str | None = None) -> dict:
     """Render one platform clip through the config-driven Shorts soul pipeline."""
+    # ffmpeg in shorts_render.py runs with cwd=work_dir, so every path handed
+    # down must be absolute (a relative --source like output/foo.mp4 would fail).
+    source_path = Path(source_path).resolve()
+    if not source_path.is_file():
+        raise RuntimeError(f"source video missing: {source_path}")
+    out_path = Path(out_path).resolve()
+    work_dir = Path(work_dir).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     target = float((style_cfg.get("story") or {}).get("target_duration_sec") or 35.0)
     story = ss.generate_emotional_story(
