@@ -122,6 +122,15 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}/skills/mrbeast-cartoon/scripts
         run: |
           set -euo pipefail
+          # Fresh cloud runner: output/ is gitignored, so bootstrap plan files when missing.
+          if [ ! -s output/strategy.json ]; then
+            echo "output/strategy.json missing — bootstrapping offline strategy..."
+            python3 scripts/trend_brain.py --offline
+          fi
+          if [ ! -s output/scenes.json ]; then
+            echo "output/scenes.json missing — generating fresh scene plan (script-only)..."
+            python3 scripts/generate_mrbeast_mission.py --script-only
+          fi
           # Pick a source video: prefer a small existing render/test; fall back to generating a quality test.
           SRC=""
           for c in output/final_episode.mp4 output/quality_test_20s.mp4 output/final_soul_test_35s.mp4 output/mrbeast_challenge_test_35s.mp4; do
@@ -281,6 +290,15 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/skills/mrbeast-cartoon/scripts
         run: |
+          set -euo pipefail
+          if [ ! -s output/strategy.json ]; then
+            echo "output/strategy.json missing — bootstrapping offline strategy..."
+            python3 scripts/trend_brain.py --offline
+          fi
+          if [ ! -s output/scenes.json ]; then
+            echo "output/scenes.json missing — generating fresh scene plan (script-only)..."
+            python3 scripts/generate_mrbeast_mission.py --script-only
+          fi
           python3 scripts/longform_cron.py --min-free-mb 1500
 
       - name: Upload longform logs/status artifacts (debug)
