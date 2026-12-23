@@ -160,6 +160,7 @@ jobs:
             echo "::error::No source video available for Shorts packaging"
             exit 1
           fi
+          SRC="$(realpath "$SRC")"
           echo "Using source: $SRC"
           python3 scripts/platform_creator.py --source "$SRC" --min-free-mb 200
           echo "PACKAGE_DIR=$(python3 - <<'PY'

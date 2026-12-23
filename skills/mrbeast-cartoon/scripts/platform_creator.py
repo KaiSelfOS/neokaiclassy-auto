@@ -401,7 +401,7 @@ def find_source(explicit: str | None, needed_end: float) -> tuple[Path | None, d
     if not existing:
         return None, {}
 
-    probed = [(p, probe_media(p)) for p in existing]
+    probed = [(Path(p).resolve(), probe_media(p)) for p in existing]
     for p, info in probed:
         if (info.get("duration") or 0) >= needed_end - 1.0:
             return p, info
@@ -875,6 +875,8 @@ def main() -> int:
     prelim_windows = compute_windows(scenes, episode, None)
     needed_end = max(w["end"] for w in prelim_windows.values())
     source_path, source_info = find_source(args.source or None, needed_end)
+    if source_path is not None:
+        source_path = Path(source_path).resolve()
     src_dur = source_info.get("duration") if source_info else None
     windows = compute_windows(scenes, episode, src_dur)
 

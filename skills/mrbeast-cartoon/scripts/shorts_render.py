@@ -396,6 +396,11 @@ def render_scene_clip(
     work_dir: Path,
     crf: int | None = None,
 ) -> Path:
+    # ffmpeg runs with cwd=work_dir; relative source paths (e.g.
+    # "output/music_brain_test_20s.mp4") would not resolve there.
+    src = Path(src).resolve()
+    if not src.is_file():
+        raise ShortsRenderError(f"scene source missing: {src}")
     video = cfg.get("video") or {}
     pacing = cfg.get("pacing") or {}
     kb = pacing.get("ken_burns") or {}
@@ -597,10 +602,10 @@ def render_soul_short(
     audio_cfg = cfg.get("audio") or {}
     pacing_cfg = cfg.get("pacing") or {}
     target = float(target_duration or story_cfg.get("target_duration_sec") or 35.0)
-    source = Path(source)
+    source = Path(source).resolve()
     out_path = Path(out_path)
     work_dir = Path(work_dir)
-    if not source.exists():
+    if not source.is_file():
         raise ShortsRenderError(f"source missing: {source}")
     if abs(float(pacing_cfg.get("speed") or 1.0) - 1.0) > 1e-6:
         raise ShortsRenderError(f"pacing.speed must be 1.0 (got {pacing_cfg.get('speed')})")
