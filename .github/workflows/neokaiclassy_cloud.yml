@@ -71,7 +71,7 @@ jobs:
       - name: Install Python deps
         run: |
           python -m pip install --upgrade pip
-          pip install numpy scipy soundfile pillow edge-tts google-api-python-client google-auth-oauthlib google-auth-httplib2
+          pip install numpy scipy soundfile pillow edge-tts google-api-python-client google-auth-oauthlib google-auth-httplib2 google-genai Pillow
 
       - name: Install lemo-opuscar deps + Playwright Chromium
         working-directory: skills/lemo-opuscar
@@ -178,6 +178,7 @@ jobs:
         working-directory: skills/mrbeast-cartoon
         env:
           PYTHONPATH: ${{ github.workspace }}/skills/mrbeast-cartoon/scripts
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           python3 scripts/auto_publish_cleanup.py --platforms youtube
 
@@ -289,7 +290,7 @@ jobs:
       - name: Install Python deps
         run: |
           python -m pip install --upgrade pip
-          pip install numpy scipy soundfile pillow edge-tts google-api-python-client google-auth-oauthlib google-auth-httplib2
+          pip install numpy scipy soundfile pillow edge-tts google-api-python-client google-auth-oauthlib google-auth-httplib2 google-genai Pillow
 
       - name: Install Remotion deps (if present)
         run: |
@@ -345,6 +346,7 @@ jobs:
         working-directory: skills/mrbeast-cartoon
         env:
           PYTHONPATH: ${{ github.workspace }}/skills/mrbeast-cartoon/scripts
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           set -euo pipefail
           if [ ! -s output/strategy.json ]; then

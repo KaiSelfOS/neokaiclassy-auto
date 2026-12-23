@@ -132,6 +132,72 @@ def _credentials_from_env(cfg: dict):
     return creds
 
 
+def _thumb_hook_from_meta(meta: dict) -> str:
+    desc = str(meta.get("description") or "")
+    m = re.search(r"(?im)^\s*HOOK\s*:\s*(.+?)\s*$", desc)
+    if m:
+        return m.group(1).strip()
+    return str(meta.get("title") or "LAST TO QUIT WINS")
+
+
+def generate_and_upload_youtube_thumbnail(service, video_id: str, meta: dict,
+                                          work_dir: Path | None = None) -> dict | None:
+    """Generate a Gemini thumbnail and set it on YouTube. Never raises fatally."""
+    if not video_id:
+        plog("thumbnail: no video_id, skipping")
+        return None
+    try:
+        import subprocess as _sp
+        from googleapiclient.http import MediaFileUpload as _MFU
+    except Exception as e:
+        plog(f"thumbnail: missing deps ({e}) — skipping")
+        return None
+    work_dir = Path(work_dir or (OUT / "tmp_thumbs"))
+    work_dir.mkdir(parents=True, exist_ok=True)
+    out = work_dir / f"thumb_{video_id}.jpg"
+    title = str(meta.get("title") or "Neokaiclassy Challenge")
+    hook = _thumb_hook_from_meta(meta)
+    cmd = [
+        sys.executable, str(SCRIPTS / "thumb_gen.py"),
+        "--title", title,
+        "--hook", hook,
+        "--out", str(out),
+    ]
+    env = os.environ.copy()
+    try:
+        r = _sp.run(cmd, capture_output=True, text=True, timeout=180, env=env)
+        if r.stdout:
+            for line in r.stdout.strip().splitlines()[-6:]:
+                plog(f"thumbnail: {line[:400]}")
+        if r.stderr:
+            for line in r.stderr.strip().splitlines()[-3:]:
+                plog(f"thumbnail stderr: {line[:400]}")
+    except Exception as e:
+        plog(f"thumbnail: generator failed ({type(e).__name__}: {e}) — skipping")
+        return None
+    if not out.exists() or out.stat().st_size <= 0:
+        # thumb_gen may have chosen .png
+        alt = out.with_suffix(".png")
+        if alt.exists() and alt.stat().st_size > 0:
+            out = alt
+        else:
+            plog("thumbnail: no image produced — skipping (video already uploaded)")
+            return None
+    size = out.stat().st_size
+    if size > 2 * 1024 * 1024:
+        plog(f"thumbnail: file too large ({size} bytes) — skipping")
+        return None
+    mime = "image/png" if out.suffix.lower() == ".png" else "image/jpeg"
+    try:
+        media = _MFU(str(out), mimetype=mime, resumable=False)
+        service.thumbnails().set(videoId=video_id, media_body=media).execute()
+        plog(f"thumbnail: uploaded for video_id={video_id} ({size/1024:.0f} KB)")
+        return {"video_id": video_id, "path": str(out), "bytes": size, "mime": mime}
+    except Exception as e:
+        plog(f"thumbnail: YouTube thumbnail upload failed ({type(e).__name__}: {e}) — video already uploaded")
+        return None
+
+
 def prepare_youtube_auth() -> dict:
     """Resolve YouTube auth mode and verify credentials.
 
@@ -233,8 +299,13 @@ def upload_youtube_api(clip: Path, meta: dict, visibility: str, creds=None) -> d
             ) from e
         raise
     vid = (response or {}).get("id")
-    return {"method": "youtube_data_api", "video_id": vid,
-            "url": f"https://www.youtube.com/watch?v={vid}", "snippet_title": response.get("snippet", {}).get("title")}
+    result = {"method": "youtube_data_api", "video_id": vid,
+              "url": f"https://www.youtube.com/watch?v={vid}", "snippet_title": (response or {}).get("snippet", {}).get("title")}
+    # Auto-generate + upload thumbnail (graceful; never fails the video upload).
+    thumb = generate_and_upload_youtube_thumbnail(service, str(vid or ""), meta)
+    if thumb:
+        result["thumbnail"] = thumb
+    return result
 
 
 def _launch_ctx(p, headless: bool = True):
