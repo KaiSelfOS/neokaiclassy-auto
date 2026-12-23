@@ -1,0 +1,263 @@
+{
+  "version": 1,
+  "updated_at": "2026-12-23T04:50:43",
+  "platforms": {
+    "youtube": {
+      "recent_spines": [
+        "locked_room_last_out",
+        "maze_fake_exit",
+        "vault_button_split"
+      ],
+      "last_spine": "vault_button_split",
+      "last_run_id": "day3_20261223_044503",
+      "updated_at": "2026-12-23T04:45:06",
+      "seeded_from_package": "/root/kai-assistant/skills/mrbeast-cartoon/output/packages/day3_20261219_044503/manifest.json",
+      "last_day": 3,
+      "last_cycle": 4
+    },
+    "instagram": {
+      "recent_spines": [
+        "maze_fake_exit",
+        "vault_button_split",
+        "vault_key_switch"
+      ],
+      "last_spine": "vault_key_switch",
+      "last_run_id": "day3_20261223_044503",
+      "updated_at": "2026-12-23T04:47:37",
+      "seeded_from_package": "/root/kai-assistant/skills/mrbeast-cartoon/output/packages/day3_20261219_044503/manifest.json",
+      "last_day": 3,
+      "last_cycle": 4
+    },
+    "facebook": {
+      "recent_spines": [
+        "vault_button_split",
+        "vault_key_switch",
+        "locked_room_last_out"
+      ],
+      "last_spine": "locked_room_last_out",
+      "last_run_id": "day3_20261223_044503",
+      "updated_at": "2026-12-23T04:50:43",
+      "seeded_from_package": "/root/kai-assistant/skills/mrbeast-cartoon/output/packages/day3_20261219_044503/manifest.json",
+      "last_day": 3,
+      "last_cycle": 4
+    }
+  },
+  "history": [
+    {
+      "at": "2026-12-19T16:45:06",
+      "run_id": "day3_20261219_164503",
+      "platform": "youtube",
+      "day": 3,
+      "cycle": 2,
+      "spine": "vault_button_split",
+      "base_index": 1,
+      "selected_index": 2,
+      "recent_before": [
+        "maze_fake_exit"
+      ]
+    },
+    {
+      "at": "2026-12-19T16:47:03",
+      "run_id": "day3_20261219_164503",
+      "platform": "instagram",
+      "day": 3,
+      "cycle": 2,
+      "spine": "vault_key_switch",
+      "base_index": 2,
+      "selected_index": 3,
+      "recent_before": [
+        "vault_button_split"
+      ]
+    },
+    {
+      "at": "2026-12-19T16:48:56",
+      "run_id": "day3_20261219_164503",
+      "platform": "facebook",
+      "day": 3,
+      "cycle": 2,
+      "spine": "locked_room_last_out",
+      "base_index": 3,
+      "selected_index": 0,
+      "recent_before": [
+        "vault_key_switch"
+      ]
+    },
+    {
+      "at": "2026-12-20T04:45:07",
+      "run_id": "day3_20261220_044503",
+      "platform": "youtube",
+      "day": 3,
+      "cycle": 2,
+      "spine": "vault_key_switch",
+      "base_index": 1,
+      "selected_index": 3,
+      "recent_before": [
+        "maze_fake_exit",
+        "vault_button_split"
+      ]
+    },
+    {
+      "at": "2026-12-20T04:47:37",
+      "run_id": "day3_20261220_044503",
+      "platform": "instagram",
+      "day": 3,
+      "cycle": 2,
+      "spine": "locked_room_last_out",
+      "base_index": 2,
+      "selected_index": 0,
+      "recent_before": [
+        "vault_button_split",
+        "vault_key_switch"
+      ]
+    },
+    {
+      "at": "2026-12-20T04:50:05",
+      "run_id": "day3_20261220_044503",
+      "platform": "facebook",
+      "day": 3,
+      "cycle": 2,
+      "spine": "maze_fake_exit",
+      "base_index": 3,
+      "selected_index": 1,
+      "recent_before": [
+        "vault_key_switch",
+        "locked_room_last_out"
+      ]
+    },
+    {
+      "at": "2026-12-21T04:45:06",
+      "run_id": "day3_20261221_044503",
+      "platform": "youtube",
+      "day": 3,
+      "cycle": 3,
+      "spine": "locked_room_last_out",
+      "base_index": 2,
+      "selected_index": 0,
+      "recent_before": [
+        "maze_fake_exit",
+        "vault_button_split",
+        "vault_key_switch"
+      ]
+    },
+    {
+      "at": "2026-12-21T04:47:39",
+      "run_id": "day3_20261221_044503",
+      "platform": "instagram",
+      "day": 3,
+      "cycle": 3,
+      "spine": "maze_fake_exit",
+      "base_index": 3,
+      "selected_index": 1,
+      "recent_before": [
+        "vault_button_split",
+        "vault_key_switch",
+        "locked_room_last_out"
+      ]
+    },
+    {
+      "at": "2026-12-21T04:50:11",
+      "run_id": "day3_20261221_044503",
+      "platform": "facebook",
+      "day": 3,
+      "cycle": 3,
+      "spine": "vault_button_split",
+      "base_index": 0,
+      "selected_index": 2,
+      "recent_before": [
+        "vault_key_switch",
+        "locked_room_last_out",
+        "maze_fake_exit"
+      ]
+    },
+    {
+      "at": "2026-12-22T04:45:07",
+      "run_id": "day3_20261222_044502",
+      "platform": "youtube",
+      "day": 3,
+      "cycle": 3,
+      "spine": "maze_fake_exit",
+      "base_index": 2,
+      "selected_index": 1,
+      "recent_before": [
+        "vault_button_split",
+        "vault_key_switch",
+        "locked_room_last_out"
+      ]
+    },
+    {
+      "at": "2026-12-22T04:48:00",
+      "run_id": "day3_20261222_044502",
+      "platform": "instagram",
+      "day": 3,
+      "cycle": 3,
+      "spine": "vault_button_split",
+      "base_index": 3,
+      "selected_index": 2,
+      "recent_before": [
+        "vault_key_switch",
+        "locked_room_last_out",
+        "maze_fake_exit"
+      ]
+    },
+    {
+      "at": "2026-12-22T04:50:50",
+      "run_id": "day3_20261222_044502",
+      "platform": "facebook",
+      "day": 3,
+      "cycle": 3,
+      "spine": "vault_key_switch",
+      "base_index": 0,
+      "selected_index": 3,
+      "recent_before": [
+        "locked_room_last_out",
+        "maze_fake_exit",
+        "vault_button_split"
+      ]
+    },
+    {
+      "at": "2026-12-23T04:45:06",
+      "run_id": "day3_20261223_044503",
+      "platform": "youtube",
+      "day": 3,
+      "cycle": 4,
+      "spine": "vault_button_split",
+      "base_index": 3,
+      "selected_index": 2,
+      "recent_before": [
+        "vault_key_switch",
+        "locked_room_last_out",
+        "maze_fake_exit"
+      ]
+    },
+    {
+      "at": "2026-12-23T04:47:37",
+      "run_id": "day3_20261223_044503",
+      "platform": "instagram",
+      "day": 3,
+      "cycle": 4,
+      "spine": "vault_key_switch",
+      "base_index": 0,
+      "selected_index": 3,
+      "recent_before": [
+        "locked_room_last_out",
+        "maze_fake_exit",
+        "vault_button_split"
+      ]
+    },
+    {
+      "at": "2026-12-23T04:50:43",
+      "run_id": "day3_20261223_044503",
+      "platform": "facebook",
+      "day": 3,
+      "cycle": 4,
+      "spine": "locked_room_last_out",
+      "base_index": 1,
+      "selected_index": 0,
+      "recent_before": [
+        "maze_fake_exit",
+        "vault_button_split",
+        "vault_key_switch"
+      ]
+    }
+  ]
+}

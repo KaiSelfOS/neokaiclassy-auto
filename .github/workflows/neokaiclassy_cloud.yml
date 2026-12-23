@@ -1,0 +1,281 @@
+name: Neokaiclassy Cloud Pipeline
+
+on:
+  schedule:
+    # IST = UTC + 5:30
+    - cron: "15 23 * * *"   # 4:45 AM IST daily  -> Shorts
+    - cron: "15 11 * * *"   # 4:45 PM IST daily  -> Shorts
+    - cron: "0 7 * * *"     # 12:30 PM IST daily -> Long-form
+  workflow_dispatch:
+    inputs:
+      job:
+        description: "Which job to run"
+        required: true
+        default: "shorts"
+        type: choice
+        options:
+          - shorts
+          - longform
+          - both
+      dry_run:
+        description: "Build/plan only (no YouTube upload, no media deletion)"
+        required: true
+        default: false
+        type: boolean
+
+concurrency:
+  group: neokaiclassy-cloud
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  shorts:
+    name: Shorts package + publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    if: >-
+      github.event_name == 'workflow_dispatch' && (inputs.job == 'shorts' || inputs.job == 'both')
+      || github.event_name == 'schedule' && (github.event.schedule == '15 23 * * *' || github.event.schedule == '15 11 * * *')
+    env:
+      PYTHONUNBUFFERED: "1"
+      TZ: Asia/Kolkata
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install system deps (FFmpeg + fonts + fonts.conf)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core fontconfig
+          ffmpeg -version | head -n 1
+          python3 --version
+
+      - name: Install Python deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy scipy soundfile pillow edge-tts google-api-python-client google-auth-oauthlib google-auth-httplib2
+
+      - name: Restore YouTube auth from GitHub Secrets (never committed)
+        shell: bash
+        env:
+          YT_CLIENT_SECRET_JSON: ${{ secrets.YT_CLIENT_SECRET_JSON }}
+          YT_TOKEN_JSON: ${{ secrets.YT_TOKEN_JSON }}
+        run: |
+          set -euo pipefail
+          mkdir -p skills/mrbeast-cartoon/auth
+          umask 077
+          if [ -z "${YT_CLIENT_SECRET_JSON:-}" ] || [ -z "${YT_TOKEN_JSON:-}" ]; then
+            echo "::error::Missing GitHub Secrets YT_CLIENT_SECRET_JSON and/or YT_TOKEN_JSON"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import os, json, pathlib
+          auth = pathlib.Path('skills/mrbeast-cartoon/auth')
+          auth.mkdir(parents=True, exist_ok=True)
+          def write(name, envkey):
+              raw = os.environ[envkey]
+              # secret may be raw JSON or base64-ish escaped; accept JSON text
+              obj = json.loads(raw)
+              p = auth / name
+              p.write_text(json.dumps(obj, indent=2, ensure_ascii=False) + "\n", encoding='utf-8')
+              os.chmod(p, 0o600)
+              print('wrote', p, 'keys=', list(obj.keys())[:6])
+          write('client_secret.json', 'YT_CLIENT_SECRET_JSON')
+          write('youtube_token.json', 'YT_TOKEN_JSON')
+          PY
+
+      - name: Verify YouTube token (refresh + channel check)
+        working-directory: skills/mrbeast-cartoon
+        run: |
+          python3 - <<'PY'
+          import youtube_auth as ya, json
+          from pathlib import Path
+          creds = ya.ensure_credentials(Path('auth/youtube_token.json'), scopes=list(ya.SCOPES), client_secret_file=Path('auth/client_secret.json'), save=True, force_refresh=True)
+          info = ya.fetch_channel_info(creds)
+          print(json.dumps(info, indent=2, ensure_ascii=False))
+          title = (info.get('channel_title') or '').lower()
+          cid = info.get('channel_id') or ''
+          assert cid, 'no channel id returned'
+          assert ('neokaiclassy' in title) or (cid == 'UCHRvPg4DcjEkXodnk2t-4eA'), f'unexpected channel: {info}'
+          print('YOUTUBE AUTH OK')
+          PY
+
+      - name: Build Shorts package (config-driven, 1.0x, -14 LUFS, BT.709)
+        working-directory: skills/mrbeast-cartoon
+        run: |
+          set -euo pipefail
+          # Pick a source video: prefer a small existing render/test; fall back to generating a quality test.
+          SRC=""
+          for c in output/final_episode.mp4 output/quality_test_20s.mp4 output/final_soul_test_35s.mp4 output/mrbeast_challenge_test_35s.mp4; do
+            if [ -f "$c" ]; then SRC="$c"; break; fi
+          done
+          if [ -z "$SRC" ]; then
+            echo "No source mp4 found; rendering quality-test source (20s) ..."
+            python3 scripts/render_cartoon.py --quality-test --workers 1 || true
+            for c in output/music_brain_test_20s.mp4 output/quality_test_20s.mp4; do
+              if [ -f "$c" ]; then SRC="$c"; break; fi
+            done
+          fi
+          if [ -z "$SRC" ]; then
+            echo "::error::No source video available for Shorts packaging"
+            exit 1
+          fi
+          echo "Using source: $SRC"
+          python3 scripts/platform_creator.py --source "$SRC" --min-free-mb 200
+          echo "PACKAGE_DIR=$(python3 - <<'PY'
+          import json
+          p=json.load(open('output/packages/latest_run.json'))
+          print(p['run_dir'])
+          PY
+          )" >> $GITHUB_ENV
+
+      - name: Upload Shorts to YouTube (skipped when dry_run=true)
+        if: env.DRY_RUN != 'true'
+        working-directory: skills/mrbeast-cartoon
+        run: |
+          python3 scripts/auto_publish_cleanup.py --platforms youtube
+
+      - name: Dry-run publish plan (no upload, no deletion)
+        if: env.DRY_RUN == 'true'
+        working-directory: skills/mrbeast-cartoon
+        run: |
+          python3 scripts/auto_publish_cleanup.py --dry-run --platforms youtube
+
+      - name: Commit updated Shorts story history (prevents repeats)
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add skills/mrbeast-cartoon/output/shorts_story_history.json || true
+          if git diff --cached --quiet; then
+            echo "No story-history changes to commit."
+            exit 0
+          fi
+          git commit -m "chore(shorts): update story history [skip ci]"
+          # rebase in case another run pushed
+          git pull --rebase origin "${GITHUB_REF_NAME}" || true
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+
+      - name: Upload package manifest/log artifacts (debug)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shorts-cloud-artifacts
+          if-no-files-found: ignore
+          retention-days: 7
+          path: |
+            skills/mrbeast-cartoon/output/packages/latest_run.json
+            skills/mrbeast-cartoon/output/packages/*/manifest.json
+            skills/mrbeast-cartoon/output/a2z_pipeline.log
+            skills/mrbeast-cartoon/output/shorts_story_history.json
+
+  longform:
+    name: Long-form render + publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    if: >-
+      github.event_name == 'workflow_dispatch' && (inputs.job == 'longform' || inputs.job == 'both')
+      || github.event_name == 'schedule' && github.event.schedule == '0 7 * * *'
+    env:
+      PYTHONUNBUFFERED: "1"
+      TZ: Asia/Kolkata
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Setup Node (for Remotion/long-form renderer)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install system deps (FFmpeg)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core fontconfig
+          ffmpeg -version | head -n 1
+
+      - name: Install Python deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy scipy soundfile pillow edge-tts google-api-python-client google-auth-oauthlib google-auth-httplib2
+
+      - name: Install Remotion deps (if present)
+        run: |
+          if [ -f skills/mrbeast-cartoon/remotion/package.json ]; then
+            cd skills/mrbeast-cartoon/remotion
+            npm ci || npm install
+          fi
+
+      - name: Restore YouTube auth from GitHub Secrets (never committed)
+        shell: bash
+        env:
+          YT_CLIENT_SECRET_JSON: ${{ secrets.YT_CLIENT_SECRET_JSON }}
+          YT_TOKEN_JSON: ${{ secrets.YT_TOKEN_JSON }}
+        run: |
+          set -euo pipefail
+          mkdir -p skills/mrbeast-cartoon/auth
+          umask 077
+          if [ -z "${YT_CLIENT_SECRET_JSON:-}" ] || [ -z "${YT_TOKEN_JSON:-}" ]; then
+            echo "::error::Missing GitHub Secrets YT_CLIENT_SECRET_JSON and/or YT_TOKEN_JSON"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import os, json, pathlib
+          auth = pathlib.Path('skills/mrbeast-cartoon/auth')
+          auth.mkdir(parents=True, exist_ok=True)
+          def write(name, envkey):
+              obj = json.loads(os.environ[envkey])
+              p = auth / name
+              p.write_text(json.dumps(obj, indent=2, ensure_ascii=False) + "\n", encoding='utf-8')
+              os.chmod(p, 0o600)
+              print('wrote', p)
+          write('client_secret.json', 'YT_CLIENT_SECRET_JSON')
+          write('youtube_token.json', 'YT_TOKEN_JSON')
+          PY
+
+      - name: Auth check / dry-run (no render, no upload, no deletion)
+        if: env.DRY_RUN == 'true'
+        working-directory: skills/mrbeast-cartoon
+        run: |
+          python3 scripts/longform_cron.py --dry-run
+
+      - name: Run long-form pipeline (render + upload + verify + cleanup)
+        if: env.DRY_RUN != 'true'
+        working-directory: skills/mrbeast-cartoon
+        run: |
+          python3 scripts/longform_cron.py --min-free-mb 1500
+
+      - name: Upload longform logs/status artifacts (debug)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: longform-cloud-artifacts
+          if-no-files-found: ignore
+          retention-days: 7
+          path: |
+            skills/mrbeast-cartoon/output/longform_cron.log
+            skills/mrbeast-cartoon/output/longform_cron_status.json
+            skills/mrbeast-cartoon/output/upload_metadata.txt
+            skills/mrbeast-cartoon/output/episode.json

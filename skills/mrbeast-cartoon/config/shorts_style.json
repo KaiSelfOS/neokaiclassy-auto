@@ -1,0 +1,290 @@
+{
+  "version": 1,
+  "name": "shorts_soul_style",
+  "enforce": {
+    "speed": 1.0,
+    "forbid_atempo_gt_1": true,
+    "forbid_setpts_lt_1": true,
+    "no_forced_like_subscribe_spam": true
+  },
+  "story": {
+    "tone": "high_stakes_challenge",
+    "tone_rules": {
+      "hook": "0-2s: concrete number(s) + immediate challenge premise; no soft backstory",
+      "body": "real twist, rule change, countdown pressure, or tough trade-off every 8-10s",
+      "payoff": "decisive, surprising or satisfying challenge winner/twist ending; no forced CTA"
+    },
+    "hook_requires_number": true,
+    "target_duration_sec": 35.0,
+    "min_duration_sec": 30.0,
+    "max_duration_sec": 58.0,
+    "hook_window_sec": [
+      0.0,
+      2.0
+    ],
+    "open_loop_every_sec": [
+      8.0,
+      10.0
+    ],
+    "voice": "en-US-ChristopherNeural",
+    "rate": "+0%",
+    "pitch": "+0Hz",
+    "volume": "+0%",
+    "dramatic_before_roles": [
+      "reveal",
+      "closing"
+    ],
+    "banned_cliches": [
+      "imagine",
+      "in a world",
+      "did you know",
+      "let's dive in",
+      "game changer",
+      "shocking truth",
+      "unbelievable",
+      "mind-blowing",
+      "you won't believe",
+      "in today's video",
+      "without further ado",
+      "little did they know",
+      "buckle up",
+      "hold on to your hats",
+      "the ultimate",
+      "life-changing",
+      "prepare to be amazed",
+      "here's the kicker",
+      "at the end of the day",
+      "make no mistake",
+      "it's important to note",
+      "delve into",
+      "unlock the secret",
+      "secret sauce",
+      "next level",
+      "jaw-dropping",
+      "you have to see to believe",
+      "wait for the last twist"
+    ],
+    "forced_cta_patterns": [
+      "like and subscribe",
+      "smash that like",
+      "hit the bell",
+      "don't forget to subscribe",
+      "subscribe now"
+    ],
+    "power_words": [
+      "prize",
+      "win",
+      "won",
+      "winner",
+      "wins",
+      "keep",
+      "keeps",
+      "kept",
+      "last",
+      "locked",
+      "trapped",
+      "key",
+      "keys",
+      "door",
+      "doors",
+      "exit",
+      "rule",
+      "rules",
+      "timer",
+      "seconds",
+      "minutes",
+      "hours",
+      "trap",
+      "traps",
+      "fake",
+      "vault",
+      "maze",
+      "pro",
+      "rookie",
+      "offer",
+      "offered",
+      "split",
+      "quit",
+      "grab",
+      "grabbed",
+      "snatched",
+      "ran",
+      "refused",
+      "shared",
+      "cash",
+      "million",
+      "button",
+      "panic",
+      "panicked",
+      "broke",
+      "nothing",
+      "choice",
+      "chance",
+      "chances",
+      "room",
+      "wall",
+      "walls",
+      "lights",
+      "red",
+      "moving",
+      "sand",
+      "case",
+      "lock",
+      "camera",
+      "closet"
+    ]
+  },
+  "pauses": {
+    "normal_range_ms": [
+      250,
+      400
+    ],
+    "normal_default_ms": 320,
+    "dramatic_range_ms": [
+      500,
+      800
+    ],
+    "dramatic_default_ms": 650,
+    "lead_in_range_ms": [
+      100,
+      200
+    ],
+    "lead_in_default_ms": 150,
+    "tail_range_ms": [
+      550,
+      900
+    ],
+    "tail_default_ms": 650
+  },
+  "pacing": {
+    "speed": 1.0,
+    "min_scene_hold_sec": 3.5,
+    "target_scene_hold_sec": 3.9,
+    "scene_transition": "clean_cut_with_soft_whoosh",
+    "ken_burns": {
+      "enabled": true,
+      "zoom_start": 1.0,
+      "zoom_end": 1.055,
+      "pan_x_px": 10,
+      "pan_y_px": 6,
+      "fps": 30
+    }
+  },
+  "captions": {
+    "enabled": true,
+    "max_words": 3,
+    "max_chars": 20,
+    "chars_per_sec_min": 1.8,
+    "font": "assets/fonts/LilitaOne-Regular.ttf",
+    "font_name": "Lilita One",
+    "font_size": 74,
+    "margin_v": 286,
+    "margin_lr": 38,
+    "outline": 10,
+    "shadow": 2,
+    "text_color": "#FFFDF5",
+    "outline_color": "#0B1020",
+    "highlight_color": "#FFD12A",
+    "safe_bottom_pct": 0.22,
+    "uppercase": false,
+    "fade_ms": 65,
+    "header_template": "DAY {day}  /  A SHORT STORY"
+  },
+  "audio": {
+    "target_lufs": -14.0,
+    "true_peak_db": -1.5,
+    "lra": 7.0,
+    "sample_rate": 48000,
+    "voice_peak": 0.9,
+    "bgm": {
+      "enabled": true,
+      "style": "high_energy_challenge",
+      "engine": "music_brain_synth",
+      "moods": [
+        "challenge_drive",
+        "challenge_payoff"
+      ],
+      "bpm": 134,
+      "root_midi": 41,
+      "energy": 1.0,
+      "twist_roles": [
+        "turn",
+        "twist",
+        "reveal"
+      ],
+      "tension_build_sec": 1.5,
+      "tension_gain": 0.62,
+      "switch_at_pct": 0.62,
+      "crossfade_sec": 1.8,
+      "bed_target_lufs": -23.0,
+      "fade_in_sec": 0.45,
+      "fade_out_sec": 1.1
+    },
+    "sidechain": {
+      "threshold": 0.03,
+      "ratio": 8,
+      "attack_ms": 20,
+      "release_ms": 500
+    },
+    "sfx": {
+      "enabled": true,
+      "cache_dir": "assets/sfx",
+      "whoosh": {
+        "file": "shorts_gentle_whoosh.wav",
+        "gain": 0.16,
+        "at_scene_changes": true
+      },
+      "pop": {
+        "file": "shorts_soft_pop.wav",
+        "gain": 0.15,
+        "roles": [
+          "hook",
+          "reveal",
+          "closing"
+        ]
+      },
+      "riser": {
+        "file": "shorts_soft_riser.wav",
+        "gain": 0.13,
+        "before_roles": [
+          "reveal"
+        ],
+        "lead_sec": 1.7
+      }
+    }
+  },
+  "video": {
+    "width": 720,
+    "height": 1280,
+    "fps": 30,
+    "crf": 24,
+    "temp_crf": 18,
+    "preset": "veryfast",
+    "codec": "h264",
+    "pix_fmt": "yuv420p",
+    "color_range": "tv",
+    "colorspace": "bt709",
+    "color_primaries": "bt709",
+    "color_trc": "bt709",
+    "profile": "high",
+    "level": "4.0",
+    "audio_bitrate": "128k",
+    "audio_sample_rate": 48000,
+    "foreground_y": 388,
+    "foreground_height": 405,
+    "foreground_width": 720,
+    "bg_brightness": -0.3,
+    "bg_saturation": 1.25,
+    "bg_blur_sigma": 26
+  },
+  "storage_guard": {
+    "cleanup_temp_after_render": true,
+    "min_free_mb": 300,
+    "test_output": "output/final_soul_test_35s.mp4",
+    "sdcard_test_copy": "/sdcard/Download/KaiCartoon/final_soul_test_35s.mp4"
+  },
+  "approval_gate": {
+    "local_review_only": true,
+    "auto_upload": false
+  }
+}

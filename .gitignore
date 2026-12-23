@@ -1,0 +1,37 @@
+# OS / editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+
+# Node / Remotion caches
+node_modules/
+.remotion/
+
+# Secrets (NEVER commit)
+skills/mrbeast-cartoon/auth/
+**/auth/client_secret.json
+**/auth/youtube_token.json
+**/auth/browser_profile/
+.env
+.env.*
+
+# Generated media / temp (keep small JSON history tracked explicitly)
+skills/mrbeast-cartoon/output/*
+!skills/mrbeast-cartoon/output/shorts_story_history.json
+outputs/*
+!outputs/.gitkeep
+
+
+# Local runtime junk
+*.pid
+*.lock
