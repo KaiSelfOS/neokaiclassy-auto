@@ -30,12 +30,16 @@ STYLE_PROMPT = (
     "rim lighting, countdown timer, camera drones, high contrast, 16:9 widescreen."
 )
 
-# Model candidates in preference order (image-capable Gemini/Imagen models).
+# Dynamically discovered via client.models.list(); curated current (Dec 2026)
+# Nano Banana / Gemini image model fallbacks only — no deprecated Imagen or
+# gemini-2.0/2.5-preview IDs that return 404 NOT_FOUND.
 MODEL_CANDIDATES = [
-    "imagen-3.0-generate-002",
-    "imagen-3.0-generate-001",
-    "gemini-2.0-flash-preview-image-generation",
-    "gemini-2.5-flash-image-preview",
+    "gemini-3.1-flash-image",
+    "gemini-nano-banana-2.1",
+    "gemini-3-pro-image",
+    "gemini-nano-banana-3",
+    "gemini-3.1-flash-lite-image",
+    "gemini-2.5-flash-image",
 ]
 
 
@@ -215,37 +219,40 @@ def generate_thumbnail(title: str, hook_text: str, out_path: Path = DEFAULT_OUT,
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import gemini_models as gm
+    except Exception:
+        gm = None
+
     client = genai.Client(api_key=api_key)
-    models = [model] if model else MODEL_CANDIDATES
+    if model:
+        models = [model]
+    elif gm is not None:
+        models = gm.choose_image_models(client, log=log) or MODEL_CANDIDATES
+    else:
+        models = MODEL_CANDIDATES
+    log(f"image model candidates: {models[:4]}")
     errors: list[str] = []
 
     for m in models:
         try:
-            log(f"trying model={m}")
+            log(f"calling image generation with model={m}")
             data = None
-            # Prefer generate_images for imagen-* models, else generate_content.
-            if m.startswith("imagen-"):
+            try:
+                data = _try_generate_content_image(client, m, prompt)
+            except Exception as e:
+                msg = str(e)
+                if "404" in msg or "NOT_FOUND" in msg.upper():
+                    log(f"model={m} returned 404 NOT_FOUND — skipping to next candidate")
+                errors.append(f"{m}:generate_content:{type(e).__name__}:{msg[:220]}")
+                data = None
+            if not data and m.startswith("imagen-"):
+                # Legacy SDK path only if an Imagen model ever appears in list().
                 try:
                     data = _try_generate_images(client, m, prompt)
                 except Exception as e:
-                    errors.append(f"{m}:generate_images:{type(e).__name__}:{e}")
-                    data = None
-                if not data:
-                    try:
-                        data = _try_generate_content_image(client, m, prompt)
-                    except Exception as e:
-                        errors.append(f"{m}:generate_content:{type(e).__name__}:{e}")
-            else:
-                try:
-                    data = _try_generate_content_image(client, m, prompt)
-                except Exception as e:
-                    errors.append(f"{m}:generate_content:{type(e).__name__}:{e}")
-                    data = None
-                if not data:
-                    try:
-                        data = _try_generate_images(client, m, prompt)
-                    except Exception as e:
-                        errors.append(f"{m}:generate_images:{type(e).__name__}:{e}")
+                    errors.append(f"{m}:generate_images:{type(e).__name__}:{str(e)[:220]}")
             if data:
                 saved = _save_under_2mb(data, out_path)
                 # verify size

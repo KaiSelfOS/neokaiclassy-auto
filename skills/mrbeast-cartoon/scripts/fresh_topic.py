@@ -42,6 +42,7 @@ OUT = BASE / "output"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+import gemini_models as gm  # noqa: E402
 import shorts_story as ss  # noqa: E402
 
 SHORTS_HISTORY = OUT / "shorts_story_history.json"
@@ -50,8 +51,6 @@ FRESH_TOPIC_PATH = OUT / "fresh_topic.json"
 STRATEGY_PATH = OUT / "strategy.json"
 EPISODE_PATH = OUT / "episode.json"
 TREND_HISTORY_JSONL = OUT / "trend_brain_history.jsonl"
-
-GEMINI_MODELS = ["gemini-2.0-flash", "gemini-2.5-flash", "gemini-1.5-flash"]
 ALLOWED_ROLES = [
     "hook", "stake", "rule", "turn", "pressure", "resolve",
     "twist", "action", "nearmiss", "reveal", "payoff", "closing",
@@ -252,9 +251,14 @@ Rules: banned clichés ("like and subscribe", "smash that button", "wait for it"
 no forced CTAs, human conversational tone, concrete numbers, escalating stakes, decisive surprising payoff.
 Attempt #{attempt}: be boldly different from every item in the avoid list."""
 
-    for model in GEMINI_MODELS:
+    client = genai.Client(api_key=api_key)
+    # Dynamically discover current Gemini Flash models supporting generateContent
+    # (avoids 404 NOT_FOUND from deprecated/shut-down model IDs).
+    models = gm.choose_text_flash_models(client, log=log)
+    log(f"Gemini text model candidates (latest first): {models[:4]}")
+    for model in models:
         try:
-            client = genai.Client(api_key=api_key)
+            log(f"calling generate_content with model={model}")
             resp = client.models.generate_content(
                 model=model,
                 contents=prompt,
@@ -282,7 +286,11 @@ Attempt #{attempt}: be boldly different from every item in the avoid list."""
                 "source": f"gemini:{model}",
             }
         except Exception as e:
-            log(f"model={model} failed ({type(e).__name__}: {str(e)[:220]})")
+            msg = str(e)[:220]
+            if "404" in msg or "NOT_FOUND" in msg.upper():
+                log(f"model={model} returned 404 NOT_FOUND — skipping to next available model")
+            else:
+                log(f"model={model} failed ({type(e).__name__}: {msg})")
             continue
     return None
 
