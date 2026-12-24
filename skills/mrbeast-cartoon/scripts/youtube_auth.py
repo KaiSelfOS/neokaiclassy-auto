@@ -22,6 +22,7 @@ import importlib.util
 import json
 import os
 import secrets
+import socket
 import subprocess
 import sys
 import urllib.parse
@@ -76,17 +77,23 @@ def ensure_dependencies(auto_install: bool = True) -> None:
     ]
     attempts = [base_cmd, base_cmd + ["--break-system-packages"]]
     last = None
+    def _pip(cmd):
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+        except subprocess.TimeoutExpired as e:
+            raise YouTubeAuthError(f"dependency install timed out after 240s: {' '.join(cmd)}") from e
+
     for cmd in attempts:
-        r = subprocess.run(cmd)
+        r = _pip(cmd)
         last = r
         if r.returncode == 0 and not missing_dependencies():
             log("Google API client libraries installed")
             return
-        if last.returncode != 0 and ("No module named pip" in (last.stderr or "") if last.stderr else False):
-            subprocess.run([sys.executable, "-m", "ensurepip", "--upgrade"])
+        if last.returncode != 0 and last.stderr and "No module named pip" in last.stderr:
+            _pip([sys.executable, "-m", "ensurepip", "--upgrade"])
     # One final attempt after ensurepip/fallback
     if missing_dependencies():
-        r = subprocess.run(base_cmd + ["--break-system-packages"])
+        r = _pip(base_cmd + ["--break-system-packages"])
         last = r
     if missing_dependencies():
         raise YouTubeAuthError(
@@ -279,8 +286,9 @@ def build_youtube_service(creds):
 def fetch_channel_info(creds) -> dict:
     """Return channel title/id for a valid token; raises YouTubeAuthError on auth failure."""
     try:
+        socket.setdefaulttimeout(90)
         service = build_youtube_service(creds)
-        resp = service.channels().list(part="snippet,contentDetails", mine=True).execute()
+        resp = service.channels().list(part="snippet,contentDetails", mine=True).execute(num_retries=2)
     except YouTubeAuthError:
         raise
     except Exception as e:

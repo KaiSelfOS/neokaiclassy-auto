@@ -37,6 +37,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -95,6 +96,49 @@ CHUNK_CRF = "18"
 CHUNK_PRESET = "veryfast"
 AUDIO_BITRATE = "192k"
 
+# Explicit hard timeouts (seconds) so no FFmpeg/Playwright/yt-dlp call can hang forever.
+FFPROBE_TIMEOUT = 90
+AUDIO_TIMEOUT = 180
+MIX_TIMEOUT = 420
+CARDS_TIMEOUT = 1200
+CANVAS_TIMEOUT = 1200
+ENCODE_TIMEOUT = 1200
+CONCAT_TIMEOUT = 300
+TTS_TIMEOUT = 45
+RENDER_START = time.time()
+
+
+def stage_log(name: str, msg: str = "") -> None:
+    el = (time.time() - RENDER_START) / 60.0
+    log(f"[STAGE {name} +{el:.1f}m] {msg}".rstrip())
+
+
+def run_checked(cmd, label: str, timeout: float, cwd=None, env=None, stdout=None, stderr=None):
+    """Run subprocess in its own process group with a hard wall-clock timeout."""
+    t0 = time.time()
+    proc = subprocess.Popen(
+        cmd, cwd=cwd, env=env, stdout=stdout, stderr=stderr, start_new_session=True,
+    )
+    try:
+        rc = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=15)
+        except Exception:
+            pass
+        raise RuntimeError(f"{label} TIMED OUT after {timeout}s (killed process group)")
+    if rc != 0:
+        raise RuntimeError(f"{label} failed with code {rc}")
+    log(f"{label} finished in {time.time() - t0:.1f}s")
+    return rc
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # small shell helpers
@@ -105,7 +149,7 @@ def log(msg: str) -> None:
 def probe_duration(path) -> float:
     r = subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=True,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=True, timeout=FFPROBE_TIMEOUT,
     )
     return float(r.stdout.strip())
 
@@ -114,7 +158,7 @@ def probe_frames(path) -> int:
     r = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets",
          "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(path)],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=True,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=True, timeout=FFPROBE_TIMEOUT,
     )
     return int(r.stdout.strip().split(",")[0])
 
@@ -163,7 +207,10 @@ async def synth_jobs(jobs, tts_cache: Path, concurrency=4):
             for attempt in range(4):
                 try:
                     tmp = path.with_suffix(f".part{attempt}.mp3")
-                    await edge_tts.Communicate(text, VOICE, rate=rate, pitch="+0Hz").save(str(tmp))
+                    await asyncio.wait_for(
+                        edge_tts.Communicate(text, VOICE, rate=rate, pitch="+0Hz").save(str(tmp)),
+                        timeout=TTS_TIMEOUT,
+                    )
                     if tmp.stat().st_size < 1200:
                         raise RuntimeError("edge-tts returned an empty clip")
                     os.replace(tmp, path)
@@ -179,7 +226,7 @@ async def synth_jobs(jobs, tts_cache: Path, concurrency=4):
 def decode_audio(path: Path, sr=SR, ac=2) -> np.ndarray:
     r = subprocess.run(
         ["ffmpeg", "-v", "error", "-i", str(path), "-f", "f32le", "-ac", str(ac), "-ar", str(sr), "pipe:1"],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=AUDIO_TIMEOUT,
     )
     return np.frombuffer(r.stdout, dtype=np.float32).reshape(-1, ac).copy()
 
@@ -204,6 +251,7 @@ def atempo(x: np.ndarray, factor: float) -> np.ndarray:
         ["ffmpeg", "-v", "error", "-f", "f32le", "-ar", str(SR), "-ac", str(x.shape[1]), "-i", "pipe:0",
          "-filter:a", f"atempo={factor:.5f}", "-f", "f32le", "-ar", str(SR), "-ac", str(x.shape[1]), "pipe:1"],
         input=x.astype(np.float32).tobytes(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+        timeout=AUDIO_TIMEOUT,
     )
     return np.frombuffer(r.stdout, dtype=np.float32).reshape(-1, x.shape[1]).copy()
 
@@ -426,9 +474,7 @@ def build_mix(beats, clips, total_dur, work_dir: Path, calm: bool = False,
         "-map", "[aout]", "-t", f"{dur:.6f}",
         "-c:a", "pcm_s16le", "-ar", str(SR), "-ac", "2", mix_wav.name,
     ]
-    r = subprocess.run(cmd, cwd=str(work_dir))
-    if r.returncode != 0:
-        raise RuntimeError(f"ffmpeg sidechain mix failed with code {r.returncode}")
+    run_checked(cmd, "ffmpeg sidechain mix", MIX_TIMEOUT, cwd=str(work_dir))
     for tmp in (voice_wav, sfx_wav):
         try:
             tmp.unlink()
@@ -613,9 +659,7 @@ def render_cards(card_beats, work_dir, cards_out):
     env = dict(os.environ)
     env.setdefault("REMOTION_DISABLE_TELEMETRY", "1")
     t0 = time.time()
-    r = subprocess.run(cmd, cwd=str(REMOTION), env=env)
-    if r.returncode != 0:
-        raise RuntimeError(f"Remotion render failed with code {r.returncode}")
+    run_checked(cmd, "Remotion cards render", CARDS_TIMEOUT, cwd=str(REMOTION), env=env)
     log(f"cards rendered in {time.time()-t0:.1f}s -> {cards_out.name}")
     return cards_out
 
@@ -629,9 +673,10 @@ def render_canvas(canvas_count, canvas_out, workers, canvas_start, canvas_dur):
     log(f"rendering canvas chunk: {canvas_count} beats ({canvas_count*CANVAS_FRAMES} frames), "
         f"start={canvas_start:.2f}s dur={canvas_dur:.2f}s workers={workers}")
     t0 = time.time()
-    r = subprocess.run(cmd, cwd=str(LEMO))
-    if r.returncode != 0:
-        raise RuntimeError(f"lemo canvas render failed with code {r.returncode}")
+    timeout = max(300, min(CANVAS_TIMEOUT, int(120 + canvas_dur * 6)))
+    run_checked(cmd, f"lemo canvas render ({canvas_dur:.0f}s)", timeout, cwd=str(LEMO))
+    if not Path(canvas_out).exists() or Path(canvas_out).stat().st_size < 10_000:
+        raise RuntimeError(f"lemo canvas render produced missing/empty output: {canvas_out}")
     log(f"canvas chunk rendered in {time.time()-t0:.1f}s -> {canvas_out.name}")
     return canvas_out
 
@@ -642,7 +687,7 @@ def probe_video_info(path) -> tuple[str, str]:
     r = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0",
          "-show_entries", "stream=pix_fmt,color_range", "-of", "csv=p=0", str(path)],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=True,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=True, timeout=FFPROBE_TIMEOUT,
     )
     parts = [z.strip() for z in r.stdout.strip().split(",")]
     pix = parts[0] if parts else ""
@@ -651,13 +696,50 @@ def probe_video_info(path) -> tuple[str, str]:
 
 
 def measure_loudness(path) -> float | None:
-    r = subprocess.run(
-        ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path),
-         "-filter_complex", "ebur128=peak=true", "-f", "null", "-"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-    )
+    try:
+        r = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path),
+             "-filter_complex", "ebur128=peak=true", "-f", "null", "-"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=AUDIO_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        log(f"warn: measure_loudness timed out for {path}")
+        return None
     matches = re.findall(r"I:\s+(-?\d+(?:\.\d+)?)\s+LUFS", r.stderr)
     return float(matches[-1]) if matches else None
+
+
+def probe_streams(path) -> dict:
+    """Return {'has_video','has_audio','width','height','duration','bytes'} using ffprobe."""
+    info = {"has_video": False, "has_audio": False, "width": None, "height": None,
+            "duration": 0.0, "bytes": 0, "error": None}
+    try:
+        info["bytes"] = Path(path).stat().st_size if Path(path).exists() else 0
+    except Exception:
+        pass
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries",
+             "format=duration:stream=codec_type,width,height", "-of", "json", str(path)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=FFPROBE_TIMEOUT,
+        )
+        if r.returncode != 0:
+            info["error"] = (r.stderr or "ffprobe failed")[-300:]
+            return info
+        data = json.loads(r.stdout or "{}")
+        info["duration"] = round(float((data.get("format") or {}).get("duration") or 0.0), 3)
+        for st in data.get("streams") or []:
+            if st.get("codec_type") == "video" and not info["has_video"]:
+                info["has_video"] = True
+                info["width"] = st.get("width")
+                info["height"] = st.get("height")
+            elif st.get("codec_type") == "audio":
+                info["has_audio"] = True
+    except subprocess.TimeoutExpired:
+        info["error"] = f"ffprobe timed out after {FFPROBE_TIMEOUT}s"
+    except Exception as e:
+        info["error"] = f"{type(e).__name__}: {e}"
+    return info
 
 
 def encode_chunk(beats, canvas_mp4, cards_mp4, ass_path: Path, mix_wav: Path,
@@ -718,7 +800,7 @@ def encode_chunk(beats, canvas_mp4, cards_mp4, ass_path: Path, mix_wav: Path,
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
         *input_args, "-filter_complex", filt,
         "-map", "[vout]", "-map", "[aout]",
-        "-c:v", "libx264", "-preset", CHUNK_PRESET, "-crf", CHUNK_CRF,
+        "-c:v", "libx264", "-preset", CHUNK_PRESET, "-threads", "0", "-crf", CHUNK_CRF,
         "-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709",
         "-color_primaries", "bt709", "-color_trc", "bt709",
         "-r", str(FPS), "-g", str(FPS * 2), "-keyint_min", str(FPS * 2),
@@ -728,15 +810,20 @@ def encode_chunk(beats, canvas_mp4, cards_mp4, ass_path: Path, mix_wav: Path,
     ]
     log(f"encoding chunk -> {chunk_out.name} ({total_dur:.1f}s, {expected_frames} frames) …")
     t0 = time.time()
-    r = subprocess.run(cmd, cwd=str(work_dir))
-    if r.returncode != 0:
-        raise RuntimeError(f"ffmpeg chunk encode failed with code {r.returncode}")
+    enc_timeout = max(300, min(ENCODE_TIMEOUT, int(180 + total_dur * 5)))
+    run_checked(cmd, f"ffmpeg chunk encode ({total_dur:.0f}s)", enc_timeout, cwd=str(work_dir))
     frames = probe_frames(chunk_out)
     dur = probe_duration(chunk_out)
+    sinfo = probe_streams(chunk_out)
     if abs(frames - expected_frames) > 1 or abs(dur - total_dur) > 0.35:
         raise RuntimeError(
             f"chunk validation failed: frames={frames} expected={expected_frames}, "
             f"dur={dur:.3f}s expected={total_dur:.3f}s"
+        )
+    if not sinfo["has_video"] or not sinfo["has_audio"] or sinfo["bytes"] < 5_000:
+        raise RuntimeError(
+            f"chunk stream validation failed: video={sinfo['has_video']} audio={sinfo['has_audio']} "
+            f"bytes={sinfo['bytes']} error={sinfo['error']}"
         )
     log(f"chunk encoded in {time.time()-t0:.1f}s -> {chunk_out.name} "
         f"({human_mb(chunk_out):.1f} MB, {frames}f, {dur:.2f}s)")
@@ -754,9 +841,9 @@ def concat_chunks(chunk_paths, final_mp4: Path, list_path: Path):
     ]
     log(f"lossless concat of {len(chunk_paths)} chunks -> {final_mp4.name} …")
     t0 = time.time()
-    r = subprocess.run(cmd, cwd=str(list_path.parent))
-    if r.returncode != 0:
-        raise RuntimeError(f"ffmpeg concat failed with code {r.returncode}")
+    run_checked(cmd, "ffmpeg concat", CONCAT_TIMEOUT, cwd=str(list_path.parent))
+    if not final_mp4.exists() or final_mp4.stat().st_size < 10_000:
+        raise RuntimeError(f"concat produced missing/empty output: {final_mp4}")
     log(f"concat done in {time.time()-t0:.1f}s -> {final_mp4} ({human_mb(final_mp4):.1f} MB)")
     return final_mp4
 
@@ -998,19 +1085,24 @@ def run_quality_test(workers: int = 1, seconds: float = 20.0):
             except Exception:
                 pass
 
+    stage_log("quality-test", f"encoding {seconds:.0f}s preview …")
     out_mp4 = OUT / f"music_brain_test_{int(round(seconds))}s.mp4"
     encode_chunk(local_beats, canvas_out, None, ass_path, mix_wav, work_dir,
                  out_mp4, seconds, total_frames)
     final_frames = probe_frames(out_mp4)
     final_dur = probe_duration(out_mp4)
     pix, rng = probe_video_info(out_mp4)
+    sinfo = probe_streams(out_mp4)
     lufs = measure_loudness(out_mp4)
     log(f"QUALITY CHECK: frames={final_frames}/{total_frames} dur={final_dur:.2f}s/{seconds:.2f}s "
-        f"pix_fmt={pix} range={rng} loudness={lufs} LUFS")
+        f"pix_fmt={pix} range={rng} loudness={lufs} LUFS bytes={sinfo['bytes']} "
+        f"video={sinfo['has_video']} audio={sinfo['has_audio']}")
     if final_frames != total_frames or abs(final_dur - seconds) > 0.2:
         raise RuntimeError("quality test duration/frame validation failed")
     if pix != "yuv420p":
         raise RuntimeError(f"quality test output pix_fmt is {pix}, expected yuv420p")
+    if not sinfo["has_video"] or not sinfo["has_audio"] or sinfo["bytes"] < 50_000:
+        raise RuntimeError(f"quality test stream validation failed: {sinfo}")
     if lufs is not None and not (-17.0 <= lufs <= -12.0):
         log(f"warn: loudness {lufs} LUFS outside expected -14 LUFS range")
 
@@ -1033,7 +1125,9 @@ def main():
     ap.add_argument("--assemble-only", action="store_true", help="reuse existing valid chunks and only concat")
     ap.add_argument("--keep-chunks", action="store_true", help="keep finished chunk mp4 files after final concat")
     ap.add_argument("--quality-test", action="store_true",
-                    help="render ONLY the 20s calm-pacing preview (output/quality_test_20s.mp4)")
+                    help="render ONLY the 20s calm-pacing preview (output/music_brain_test_20s.mp4)")
+    ap.add_argument("--minutes", type=float, default=0.0,
+                    help="cloud episode cap (fail if planned duration exceeds this cap; 0 = no cap)")
     args = ap.parse_args()
 
     if args.quality_test:
@@ -1055,7 +1149,11 @@ def main():
     limit = len(scenes) if args.limit <= 0 or args.limit >= len(scenes) else args.limit
     smoke = limit < len(scenes) or args.max_chunk_beats > 0
     selected = scenes[:limit]
+    if not selected:
+        raise SystemExit("RENDER_FAILED: scenes.json has no beats to render")
     chunks = plan_chunks(scenes, episode, limit, args.max_chunk_beats)
+    if not chunks:
+        raise SystemExit("RENDER_FAILED: chunk planner produced zero chunks")
 
     work_root = OUT / ("tmp_episode_smoke" if smoke else "tmp_episode")
     chunks_dir = work_root / "chunks"
@@ -1072,6 +1170,11 @@ def main():
 
     expected_total_frames = sum(CARD_FRAMES if b.get("kind") == "card" else CANVAS_FRAMES for b in selected)
     expected_total_dur = expected_total_frames / FPS
+    if args.minutes and expected_total_dur > args.minutes * 60 + 45:
+        raise SystemExit(
+            f"RENDER_FAILED: planned duration {expected_total_dur/60:.1f} min exceeds --minutes cap {args.minutes:.1f}"
+        )
+    stage_log("start", f"planned {expected_total_dur/60:.1f} min, {len(selected)} beats, {len(chunks)} chunks")
     log(f"mode={'SMOKE-limited' if limit < len(scenes) else 'FULL'}"
         f"{' / max-chunk-beats=' + str(args.max_chunk_beats) if args.max_chunk_beats > 0 else ''} "
         f"beats={len(selected)} chunks={len(chunks)} dur={expected_total_dur:.1f}s "
@@ -1116,6 +1219,7 @@ def main():
         canvas_before = sum(1 for z in selected[:a] if z.get("kind") != "card")
         canvas_start = canvas_before * CANVAS_DUR
 
+        stage_log(f"chunk{ci}/tts", f"TTS narration for {len(local_beats)} beats")
         # 1+2. narration + Music Brain mood BGM + audio mix for this chunk only
         clips = prepare_narration(local_beats, tts_cache)
         brain_dir = chunk_dir / "bgm_brain"
@@ -1128,6 +1232,7 @@ def main():
         log("Music Brain selected: " + " | ".join(
             f"{p['start']:.1f}-{p['end']:.1f}s {p['mood']} -> {Path(p['track_path']).name}"
             for p in playlist))
+        stage_log(f"chunk{ci}/mix", "building sidechain audio mix")
         mix_wav = build_mix(local_beats, clips, ch_dur, chunk_dir,
                             bgm_bed=bgm_bed, bgm_gain=1.0)
         del clips
@@ -1137,6 +1242,7 @@ def main():
         build_ass(local_beats, ass_path)
 
         # 4. render canvas + cards for this chunk
+        stage_log(f"chunk{ci}/visuals", f"canvas={len(local_canvas)} cards={len(local_cards)}")
         canvas_out = chunk_dir / "canvas_chunk.mp4" if local_canvas else None
         cards_out = chunk_dir / "cards_chunk.mp4" if local_cards else None
         if canvas_out is not None:
@@ -1147,6 +1253,7 @@ def main():
             log("note: Remotion concurrency is fixed at 1 for low-RAM safety")
 
         # 5. encode chunk (captions baked + loudnorm audio)
+        stage_log(f"chunk{ci}/encode", f"muxing {ch_frames} frames ({ch_dur:.1f}s)")
         tmp_out = chunk_dir / "chunk_encoded.mp4"
         encode_chunk(local_beats, canvas_out, cards_out, ass_path, mix_wav,
                      chunk_dir, tmp_out, ch_dur, ch_frames)
@@ -1166,14 +1273,30 @@ def main():
         final_mp4 = OUT / "smoke" / "smoke_final.mp4"
     else:
         final_mp4 = OUT / "final_episode.mp4"
+    stage_log("concat", f"stitching {len(chunk_paths)} chunks -> {final_mp4.name}")
     concat_chunks(chunk_paths, final_mp4, chunks_dir / "concat_list.txt")
 
     final_frames = probe_frames(final_mp4)
     final_dur = probe_duration(final_mp4)
+    sinfo = probe_streams(final_mp4)
+    min_bytes = 50_000 if smoke else 1_000_000
     log(f"final check: frames={final_frames} (expected {expected_total_frames}), "
-        f"dur={final_dur:.2f}s (expected {expected_total_dur:.2f}s)")
-    if abs(final_frames - expected_total_frames) > 1 or abs(final_dur - expected_total_dur) > 0.5:
-        raise RuntimeError("final episode validation failed")
+        f"dur={final_dur:.2f}s (expected {expected_total_dur:.2f}s), bytes={sinfo['bytes']}, "
+        f"video={sinfo['has_video']} audio={sinfo['has_audio']} {sinfo['width']}x{sinfo['height']}")
+    if abs(final_frames - expected_total_frames) > 1 or abs(final_dur - expected_total_dur) > 0.55:
+        raise RuntimeError("final episode duration/frame validation failed")
+    if not sinfo["has_video"] or not sinfo["has_audio"]:
+        raise RuntimeError(f"final episode missing stream: video={sinfo['has_video']} audio={sinfo['has_audio']}")
+    if sinfo["error"]:
+        raise RuntimeError(f"final episode ffprobe error: {sinfo['error']}")
+    if sinfo["bytes"] < min_bytes:
+        raise RuntimeError(f"final episode too small: {sinfo['bytes']} bytes < {min_bytes}")
+    if not smoke and final_dur <= 30:
+        raise RuntimeError(f"final episode duration too short: {final_dur:.1f}s")
+    if args.minutes and final_dur > args.minutes * 60 + 45:
+        raise RuntimeError(f"final episode {final_dur/60:.1f} min exceeds cap {args.minutes:.1f} min")
+    stage_log("verify", f"final MP4 valid: {final_dur/60:.1f} min, {sinfo['bytes']/1e6:.1f} MB, "
+                        f"{sinfo['width']}x{sinfo['height']}, audio={sinfo['has_audio']}")
     copy_final(final_mp4, smoke)
 
     # free chunk space after a validated full episode (keep in smoke / with --keep-chunks)

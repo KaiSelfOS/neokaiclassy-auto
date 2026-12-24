@@ -1,284 +1,457 @@
 #!/usr/bin/env python3
-"""Generate a high-CTR anime-cartoon MrBeast-style 16:9 thumbnail via Gemini.
+"""Generate a high-CTR 1280x720 YouTube thumbnail.
 
-Graceful by design:
-- missing GEMINI_API_KEY  -> warning + exit 0 (never blocks upload)
-- generation/API failure  -> warning + exit 0
-- output is always resized/compressed to <= 2 MB for YouTube API
+Primary path: dynamically discovered Gemini image / Imagen model via
+scripts/gemini_client.py (exact model logged).
+Fallback path (404 / quota / billing / SDK / missing key): NEVER silently skips.
+Builds a crisp Pillow backup thumbnail from a dramatic frame of the rendered
+MP4 (when --video is provided) with bold yellow/red outlined 2–3 word hook text
+and a red arrow + badge.
+
+Every output is strictly 1280x720 RGB JPG or PNG and <= 2 MB.
+A sidecar `<out>.meta.json` records the exact source/model/size/API status.
 """
-
 from __future__ import annotations
 
 import argparse
 import io
 import json
 import os
+import re
+import subprocess
 import sys
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_OUT = ROOT / "output" / "thumbnail.jpg"
+BASE = Path(__file__).resolve().parent.parent
+SCRIPTS = BASE / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
 
-# Locked brand style (user-specified). {title} and {hook_text} are injected.
+DEFAULT_OUT = BASE / "output" / "thumbnail.jpg"
+WIDTH, HEIGHT = 1280, 720
+MAX_BYTES = 2 * 1024 * 1024
+FONT_DIRS = [BASE / "assets" / "fonts", Path("/usr/share/fonts/truetype/dejavu")]
+
 STYLE_PROMPT = (
     "High-CTR YouTube thumbnail in vibrant anime-cartoon style for a viral challenge video "
     "titled '{title}'. Expressive shocked anime characters in the foreground (center character "
     "reaching toward camera in panic, others reacting dramatically). Giant slanted 3D comic text "
     "at the top in bright yellow and fiery red with thick black outlines reading '{hook_text}'. "
-    "Glowing yellow-red prize banner underneath reading '$50,000 PRIZE!'. Dramatic red/blue neon "
-    "rim lighting, countdown timer, camera drones, high contrast, 16:9 widescreen."
+    "Glowing yellow-red prize banner underneath. Dramatic red/blue neon rim lighting, countdown "
+    "timer, camera drones, high contrast, 16:9 widescreen, no watermark."
 )
 
-# Dynamically discovered via client.models.list(); curated current (Dec 2026)
-# Nano Banana / Gemini image model fallbacks only — no deprecated Imagen or
-# gemini-2.0/2.5-preview IDs that return 404 NOT_FOUND.
-MODEL_CANDIDATES = [
-    "gemini-3.1-flash-image",
-    "gemini-nano-banana-2.1",
-    "gemini-3-pro-image",
-    "gemini-nano-banana-3",
-    "gemini-3.1-flash-lite-image",
-    "gemini-2.5-flash-image",
-]
+STOPWORDS = {
+    "the", "a", "an", "and", "or", "of", "in", "on", "to", "for", "with", "at",
+    "by", "from", "as", "is", "are", "was", "were", "be", "been", "it", "its",
+    "this", "that", "these", "those", "i", "you", "he", "she", "we", "they",
+    "my", "your", "our", "his", "her", "their", "me", "him", "us", "them",
+    "will", "would", "can", "could", "did", "do", "does", "not", "no", "but",
+    "if", "then", "than", "so", "very", "just", "about", "after", "before",
+}
 
 
 def log(msg: str) -> None:
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
-    line = f"[thumb_gen] {ts} {msg}"
-    print(line, flush=True)
+    print(f"[thumb_gen] {ts} {msg}", flush=True)
 
 
-def _clean_text(value: str, limit: int = 80) -> str:
+def _clean_text(value: str, limit: int = 100) -> str:
     text = " ".join(str(value or "").replace("\n", " ").split()).strip()
     if len(text) > limit:
         text = text[: limit - 1].rstrip() + "…"
     return text
 
 
+def derive_hook_words(hook_text: str, title: str = "") -> str:
+    """Return a punchy 2-3 word uppercase hook for the thumbnail."""
+    raw = _clean_text(hook_text or title, 120)
+    words = re.findall(r"\$?[A-Za-z0-9][A-Za-z0-9$'’\-]*", raw)
+    # If the explicit hook is already a short 2-3 word phrase, keep it as-is.
+    if 2 <= len(words) <= 3 and len(raw) <= 28:
+        return " ".join(w.upper() for w in words)
+    scored: list[tuple[int, int, str]] = []
+    for idx, w in enumerate(words):
+        low = w.lower().strip(".,!?:;")
+        if not low or low in STOPWORDS:
+            continue
+        score = 0
+        if any(ch.isdigit() for ch in low) or "$" in low:
+            score += 4
+        if len(low) >= 5:
+            score += 2
+        if low in ("wins", "win", "last", "quit", "locked", "trapped", "escape", "survive", "insane", "twist"):
+            score += 3
+        scored.append((score, -idx, re.sub(r"[^A-Za-z0-9$]", "", w).upper()))
+    scored.sort(reverse=True)
+    picked: list[tuple[int, str]] = []
+    for _score, neg_idx, word in scored:
+        if word and all(word != p[1] for p in picked):
+            picked.append((-neg_idx, word))
+        if len(picked) >= 3:
+            break
+    picked.sort(key=lambda t: t[0])
+    out = [p[1] for p in picked if p[1]]
+    if len(out) < 2:
+        for w in words:
+            word = re.sub(r"[^A-Za-z0-9$]", "", w).upper()
+            if word and word not in out:
+                out.append(word)
+            if len(out) >= 2:
+                break
+    return " ".join(out[:3]) or "WATCH THIS"
+
+
 def build_prompt(title: str, hook_text: str) -> str:
     title = _clean_text(title, 100) or "Epic Cartoon Challenge"
-    hook_text = _clean_text(hook_text or title, 42) or "LAST TO QUIT WINS"
-    # keep hook punchy / thumbnail-readable
-    hook_text = hook_text.upper()
-    return STYLE_PROMPT.format(title=title, hook_text=hook_text)
+    hook = derive_hook_words(hook_text or title, title)
+    return STYLE_PROMPT.format(title=title, hook_text=hook)
 
 
-def _save_under_2mb(image_bytes: bytes, out_path: Path) -> Path:
-    """Save as JPG (preferred) or PNG, resized/compressed to <= 2MB."""
-    try:
-        from PIL import Image
-    except Exception as e:
-        # No Pillow: write raw bytes as-is (best effort).
-        out_path = out_path.with_suffix(".png")
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_bytes(image_bytes)
-        log(f"Pillow unavailable ({e}); wrote raw image bytes to {out_path}")
-        return out_path
+# ─────────────────────────────────────────────────────────────────────────────
+# strict image save (1280x720, <=2MB, JPG/PNG)
+def _normalize_image(img):
+    from PIL import ImageOps
+    if img.mode not in ("RGB", "RGBA"):
+        img = img.convert("RGB")
+    return ImageOps.fit(img.convert("RGB"), (WIDTH, HEIGHT), method=0, centering=(0.5, 0.5))
 
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-    # Ensure 16:9 1280x720 (YouTube recommended) while preserving content.
-    target = (1280, 720)
-    img = img.resize(target, Image.LANCZOS)
 
-    out_path = out_path.with_suffix(".jpg")
+def save_strict_thumbnail(img, out_path: Path) -> Path:
+    """Save image strictly as 1280x720 JPG/PNG <= 2 MB; verifies dimensions."""
+    from PIL import Image
+    out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    limit = 2 * 1024 * 1024
-    for quality in (92, 88, 84, 78, 72, 66, 60):
+    img = _normalize_image(img)
+    want_png = out_path.suffix.lower() == ".png"
+    if want_png:
+        buf = io.BytesIO()
+        img.save(buf, format="PNG", optimize=True)
+        data = buf.getvalue()
+        if len(data) <= MAX_BYTES:
+            out_path.write_bytes(data)
+            return _verify_saved(out_path)
+        # Fall back to JPG filename if PNG cannot fit under 2MB at 1280x720.
+        out_path = out_path.with_suffix(".jpg")
+    for quality in (92, 88, 84, 78, 72, 66, 60, 54, 48, 42, 36):
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=quality, optimize=True, progressive=True)
         data = buf.getvalue()
-        if len(data) <= limit:
+        if len(data) <= MAX_BYTES:
             out_path.write_bytes(data)
-            log(f"saved thumbnail {out_path} ({len(data)/1024:.0f} KB, q={quality})")
-            return out_path
-    # Last resort: smaller resolution.
-    img = img.resize((960, 540), Image.LANCZOS)
-    buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=74, optimize=True, progressive=True)
-    data = buf.getvalue()
-    out_path.write_bytes(data)
-    log(f"saved thumbnail {out_path} ({len(data)/1024:.0f} KB, resized fallback)")
-    return out_path
+            log(f"saved strict thumbnail {out_path} ({len(data)/1024:.0f} KB, q={quality}, {WIDTH}x{HEIGHT})")
+            return _verify_saved(out_path)
+    raise RuntimeError("could not compress thumbnail under 2 MB at 1280x720")
 
 
-def _extract_image_bytes_from_response(resp) -> bytes | None:
-    # google-genai generate_content response may carry inline image parts.
-    # Walk candidates/parts defensively across SDK shapes.
-    for cand in getattr(resp, "candidates", []) or []:
-        content = getattr(cand, "content", None)
-        parts = getattr(content, "parts", None) or []
-        for part in parts:
-            inline = getattr(part, "inline_data", None) or getattr(part, "inlineData", None)
-            if inline is None and isinstance(part, dict):
-                inline = part.get("inline_data") or part.get("inlineData")
-            if inline is None:
-                continue
-            data = getattr(inline, "data", None)
-            if data is None and isinstance(inline, dict):
-                data = inline.get("data")
-            if not data:
-                continue
-            if isinstance(data, (bytes, bytearray)):
-                return bytes(data)
-            if isinstance(data, str):
-                import base64
+def _verify_saved(path: Path) -> Path:
+    from PIL import Image
+    if not path.exists() or path.stat().st_size <= 0:
+        raise RuntimeError(f"thumbnail missing after save: {path}")
+    size = path.stat().st_size
+    if size > MAX_BYTES:
+        raise RuntimeError(f"thumbnail exceeds 2 MB ({size} bytes): {path}")
+    with Image.open(path) as im:
+        if im.size != (WIDTH, HEIGHT):
+            raise RuntimeError(f"thumbnail dimensions {im.size} != {(WIDTH, HEIGHT)}")
+        fmt = (im.format or "").upper()
+        if fmt not in ("JPEG", "PNG"):
+            raise RuntimeError(f"thumbnail format {fmt} not JPG/PNG")
+    return path
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# backup renderer (Pillow, from rendered video frame when available)
+def _font(size: int, bold: bool = True):
+    from PIL import ImageFont
+    names = ["LilitaOne-Regular.ttf", "DejaVuSans-Bold.ttf", "DejaVuSans.ttf"] if bold else [
+        "DejaVuSans-Bold.ttf", "DejaVuSans.ttf"]
+    for d in FONT_DIRS:
+        for n in names:
+            p = d / n
+            if p.exists():
                 try:
-                    return base64.b64decode(data)
+                    return ImageFont.truetype(str(p), size)
                 except Exception:
                     continue
-    # Some responses expose .generated_images / .images
-    for attr in ("generated_images", "images"):
-        items = getattr(resp, attr, None) or []
-        for item in items:
-            img = getattr(item, "image", None) or item
-            for field in ("image_bytes", "data", "_image_bytes"):
-                data = getattr(img, field, None)
-                if isinstance(data, (bytes, bytearray)) and data:
-                    return bytes(data)
-            # PIL-like image with save()
-            if hasattr(img, "save"):
-                buf = io.BytesIO()
-                img.save(buf, format="PNG")
-                return buf.getvalue()
-    return None
+    return ImageFont.load_default()
 
 
-def _try_generate_images(client, model: str, prompt: str) -> bytes | None:
-    # Imagen-style API: client.models.generate_images(model=..., prompt=...)
-    gen_images = getattr(getattr(client, "models", None), "generate_images", None)
-    if gen_images is None:
-        return None
+def probe_duration(path: Path) -> float:
+    r = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=45,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f"ffprobe failed: {(r.stderr or '')[-200:]}")
+    return float((r.stdout or "0").strip() or 0.0)
+
+
+def extract_dramatic_frame(video_path: Path, out_png: Path) -> bool:
+    """Extract a dramatic mid-video frame using bounded ffmpeg timeout."""
+    video_path = Path(video_path)
+    if not video_path.exists() or video_path.stat().st_size <= 0:
+        return False
     try:
-        resp = gen_images(model=model, prompt=prompt)
-    except TypeError:
-        # some SDK variants use different arg names
+        dur = probe_duration(video_path)
+    except Exception as e:
+        log(f"backup frame probe failed: {e}")
+        dur = 0.0
+    points = []
+    for frac in (0.42, 0.55, 0.25, 0.7, 0.1):
+        if dur > 0:
+            points.append(max(0.0, dur * frac))
+    points.extend([0.0])
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    for ts in points:
         try:
-            resp = gen_images(model=model, prompt=prompt, config={"number_of_images": 1})
-        except Exception:
-            raise
-    data = _extract_image_bytes_from_response(resp)
-    if data:
-        return data
-    # direct shapes
-    imgs = getattr(resp, "generated_images", None) or []
-    for gi in imgs:
-        image = getattr(gi, "image", None)
-        if image is None:
-            continue
-        b = getattr(image, "image_bytes", None)
-        if isinstance(b, (bytes, bytearray)) and b:
-            return bytes(b)
-        if hasattr(image, "save"):
-            buf = io.BytesIO()
-            image.save(buf, format="PNG")
-            return buf.getvalue()
-    return None
-
-
-def _try_generate_content_image(client, model: str, prompt: str) -> bytes | None:
-    # Gemini image-generation models via generate_content + IMAGE modality.
-    gen = getattr(getattr(client, "models", None), "generate_content", None)
-    if gen is None:
-        return None
-    # SDK shape varies; try a few config spellings.
-    attempts = [
-        dict(model=model, contents=prompt, config={"response_modalities": ["IMAGE", "TEXT"]}),
-        dict(model=model, contents=prompt, config={"responseModalities": ["IMAGE", "TEXT"]}),
-        dict(model=model, contents=prompt),
-    ]
-    last_err = None
-    for kwargs in attempts:
-        try:
-            resp = gen(**kwargs)
-            data = _extract_image_bytes_from_response(resp)
-            if data:
-                return data
+            if out_png.exists():
+                out_png.unlink()
+            r = subprocess.run(
+                ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                 "-ss", f"{ts:.3f}", "-i", str(video_path),
+                 "-frames:v", "1", "-q:v", "2", str(out_png)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60,
+            )
+            if r.returncode == 0 and out_png.exists() and out_png.stat().st_size > 2000:
+                log(f"backup frame extracted at {ts:.2f}s -> {out_png.name}")
+                return True
+        except subprocess.TimeoutExpired:
+            log(f"backup frame extraction timed out at {ts:.2f}s")
         except Exception as e:
-            last_err = e
-            continue
-    if last_err:
-        raise last_err
-    return None
+            log(f"backup frame extraction error: {e}")
+    return False
+
+
+def _punch_background(img):
+    from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
+    img = _normalize_image(img)
+    img = ImageEnhance.Color(img).enhance(1.18)
+    img = ImageEnhance.Contrast(img).enhance(1.12)
+    # dark gradient on left/bottom for bold text readability
+    overlay = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+    for x in range(0, WIDTH, 8):
+        alpha = int(190 * max(0.0, 1.0 - x / (WIDTH * 0.72)))
+        od.rectangle([x, 0, x + 8, HEIGHT], fill=(4, 8, 22, alpha))
+    overlay = overlay.filter(ImageFilter.GaussianBlur(2))
+    return Image.alpha_composite(img.convert("RGBA"), overlay)
+
+
+def _fallback_background():
+    from PIL import Image, ImageDraw, ImageFilter
+    img = Image.new("RGB", (WIDTH, HEIGHT), (10, 18, 44))
+    d = ImageDraw.Draw(img)
+    for y in range(HEIGHT):
+        k = y / HEIGHT
+        col = (int(8 + 90 * k), int(18 + 30 * (1 - k)), int(50 + 20 * (1 - k)))
+        d.line([(0, y), (WIDTH, y)], fill=col)
+    # bright radial burst behind center-right
+    glow = Image.new("RGB", (WIDTH, HEIGHT), (0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    for rad, col in ((520, (110, 30, 12)), (340, (210, 70, 15)), (200, (255, 170, 30))):
+        gd.ellipse([960 - rad, 420 - rad, 960 + rad, 420 + rad], fill=col)
+    glow = glow.filter(ImageFilter.GaussianBlur(60))
+    from PIL import ImageChops
+    img = ImageChops.add(img, glow)
+    return img.convert("RGBA")
+
+
+def _draw_fancy_text(canvas, text: str, center: tuple[int, int], size: int, fill):
+    from PIL import ImageDraw
+    d = ImageDraw.Draw(canvas)
+    font = _font(size, bold=True)
+    # shrink to fit 84% width
+    max_w = int(WIDTH * 0.84)
+    while size > 48:
+        bbox = d.textbbox((0, 0), text, font=font, stroke_width=8)
+        if bbox[2] - bbox[0] <= max_w:
+            break
+        size -= 8
+        font = _font(size, bold=True)
+    x, y = center
+    # outer black outline -> red outline -> yellow/red fill
+    d.text((x + 10, y + 12), text, font=font, fill=(0, 0, 0, 230), anchor="mm",
+           stroke_width=22, stroke_fill=(0, 0, 0, 255))
+    d.text((x, y), text, font=font, fill=fill, anchor="mm",
+           stroke_width=16, stroke_fill=(255, 35, 35, 255))
+    d.text((x, y), text, font=font, fill=fill, anchor="mm",
+           stroke_width=8, stroke_fill=(20, 10, 6, 255))
+    return size
+
+
+def build_backup_thumbnail(title: str, hook_text: str, out_path: Path,
+                           video_path: Path | None = None) -> tuple[Path, dict]:
+    """Build a crisp Pillow backup thumbnail from a rendered frame + hook + arrow/badge."""
+    from PIL import Image, ImageDraw, ImageFilter
+
+    tmp_frame = Path(out_path).parent / f".frame_{os.getpid()}.png"
+    used_frame = False
+    base_img = None
+    if video_path:
+        try:
+            used_frame = extract_dramatic_frame(Path(video_path), tmp_frame)
+            if used_frame:
+                base_img = Image.open(tmp_frame).convert("RGB")
+        except Exception as e:
+            log(f"backup frame load failed: {e}")
+    try:
+        canvas = _punch_background(base_img) if base_img is not None else _fallback_background()
+    finally:
+        if base_img is not None:
+            try:
+                base_img.close()
+            except Exception:
+                pass
+        try:
+            if tmp_frame.exists():
+                tmp_frame.unlink()
+        except Exception:
+            pass
+
+    hook_words = derive_hook_words(hook_text or title, title)
+    parts = hook_words.split()
+    if len(parts) == 3:
+        line1 = " ".join(parts[:2])
+        line2 = parts[2]
+    elif len(parts) == 2:
+        line1, line2 = parts[0], parts[1]
+    else:
+        line1, line2 = parts[0] if parts else "WATCH", "THIS"
+
+    # big two-line hook, left/center area
+    _draw_fancy_text(canvas, line1, (WIDTH // 2 - 130, 250), 150, (255, 225, 0, 255))
+    _draw_fancy_text(canvas, line2, (WIDTH // 2 - 130, 420), 170, (255, 245, 235, 255))
+
+    # red badge "NEW!" top-left
+    d = ImageDraw.Draw(canvas)
+    d.rounded_rectangle([54, 48, 292, 150], radius=26, fill=(225, 24, 28, 245),
+                        outline=(255, 235, 0, 255), width=8)
+    d.text((173, 98), "NEW!", font=_font(60, bold=True), fill=(255, 245, 220, 255), anchor="mm",
+           stroke_width=4, stroke_fill=(20, 10, 8, 255))
+
+    # red arrow pointing from right toward the hook text
+    arrow_layer = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    ad = ImageDraw.Draw(arrow_layer)
+    pts = [(1010, 560), (700, 480), (700, 440), (560, 520), (700, 600), (700, 560), (1010, 640)]
+    ad.polygon(pts, fill=(235, 28, 32, 245), outline=(20, 10, 8, 255))
+    ad.line(pts + [pts[0]], fill=(255, 235, 0, 255), width=8, joint="curve")
+    arrow_layer = arrow_layer.filter(ImageFilter.GaussianBlur(0.4))
+    canvas = Image.alpha_composite(canvas, arrow_layer)
+
+    # subtle bottom strip with cleaned title
+    strip = Image.new("RGBA", (WIDTH, 74), (4, 8, 20, 205))
+    canvas.alpha_composite(strip, (0, HEIGHT - 74))
+    d = ImageDraw.Draw(canvas)
+    title_line = _clean_text(title, 78) or "Neokaiclassy Challenge"
+    d.text((40, HEIGHT - 37), title_line, font=_font(34, bold=True),
+           fill=(255, 255, 255, 240), anchor="lm", stroke_width=3, stroke_fill=(0, 0, 0, 255))
+
+    saved = save_strict_thumbnail(canvas.convert("RGB"), Path(out_path))
+    meta = {"source": "backup", "model": None, "frame_from_video": bool(used_frame),
+            "video_path": str(video_path) if video_path else None,
+            "hook_text": hook_words}
+    return saved, meta
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+def _write_meta(saved_path: Path, meta: dict) -> Path:
+    from PIL import Image
+    meta = dict(meta)
+    meta["path"] = str(saved_path)
+    meta["bytes"] = saved_path.stat().st_size
+    try:
+        with Image.open(saved_path) as im:
+            meta["width"], meta["height"] = im.size
+            meta["mime"] = "image/png" if (im.format or "").upper() == "PNG" else "image/jpeg"
+    except Exception:
+        meta.setdefault("mime", "image/jpeg")
+    meta["generated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    sidecar = Path(str(saved_path) + ".meta.json")
+    sidecar.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return sidecar
+
+
+def sidecar_meta(image_path: Path) -> dict:
+    p = Path(str(image_path) + ".meta.json")
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
 
 
 def generate_thumbnail(title: str, hook_text: str, out_path: Path = DEFAULT_OUT,
-                       model: str | None = None) -> Path | None:
-    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-    if not api_key:
-        log("GEMINI_API_KEY missing — skipping thumbnail generation (video upload unaffected)")
-        return None
-
-    try:
-        from google import genai  # type: ignore
-    except Exception as e:
-        log(f"google-genai SDK unavailable ({e}) — skipping thumbnail generation")
-        return None
-
-    prompt = build_prompt(title, hook_text)
+                       model: str | None = None, video_path: Path | None = None) -> Path:
+    """Generate Gemini thumbnail or documented Pillow backup. Never silently skips."""
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    prompt = build_prompt(title, hook_text)
+    api_errors: list[str] = []
+    chosen_model = model or None
+    data = None
 
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    try:
-        import gemini_models as gm
-    except Exception:
-        gm = None
-
-    client = genai.Client(api_key=api_key)
-    if model:
-        models = [model]
-    elif gm is not None:
-        models = gm.choose_image_models(client, log=log) or MODEL_CANDIDATES
+    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    if not api_key:
+        api_errors.append("GEMINI_API_KEY missing")
+        log("GEMINI_API_KEY missing — building Pillow backup thumbnail instead of skipping")
     else:
-        models = MODEL_CANDIDATES
-    log(f"image model candidates: {models[:4]}")
-    errors: list[str] = []
-
-    for m in models:
         try:
-            log(f"calling image generation with model={m}")
-            data = None
-            try:
-                data = _try_generate_content_image(client, m, prompt)
-            except Exception as e:
-                msg = str(e)
-                if "404" in msg or "NOT_FOUND" in msg.upper():
-                    log(f"model={m} returned 404 NOT_FOUND — skipping to next candidate")
-                errors.append(f"{m}:generate_content:{type(e).__name__}:{msg[:220]}")
-                data = None
-            if not data and m.startswith("imagen-"):
-                # Legacy SDK path only if an Imagen model ever appears in list().
-                try:
-                    data = _try_generate_images(client, m, prompt)
-                except Exception as e:
-                    errors.append(f"{m}:generate_images:{type(e).__name__}:{str(e)[:220]}")
-            if data:
-                saved = _save_under_2mb(data, out_path)
-                # verify size
-                size = saved.stat().st_size
-                if size > 2 * 1024 * 1024:
-                    log(f"thumbnail still too large ({size} bytes) — skipping upload")
-                    return None
-                log(f"thumbnail ready: {saved} ({size/1024:.0f} KB)")
-                return saved
-            errors.append(f"{m}:no_image_data")
+            import gemini_client as gc
+            client = gc.make_client(api_key=api_key)
+            models = [model] if model else gc.choose_image_models(client, log=log)
+            data, chosen_model, errs = gc.generate_image_bytes(
+                prompt, client=client, models=models, log=log,
+            )
+            api_errors.extend(errs)
+            if not data:
+                log("Gemini image generation failed for all discovered models — building Pillow backup")
+                for e in errs[-4:]:
+                    log(f"  gemini error: {e}")
         except Exception as e:
-            errors.append(f"{m}:{type(e).__name__}:{e}")
-            continue
+            msg = f"{type(e).__name__}: {str(e)[:400]}"
+            api_errors.append(msg)
+            log(f"Gemini image pipeline error: {msg} — building Pillow backup")
 
-    log("thumbnail generation failed for all models — skipping (video upload unaffected)")
-    for err in errors[-4:]:
-        log(f"  - {err[:300]}")
-    return None
+    frame_note = ""
+    if data:
+        try:
+            from PIL import Image
+            img = Image.open(io.BytesIO(data))
+            saved = save_strict_thumbnail(img, out_path)
+            _write_meta(saved, {
+                "source": "gemini",
+                "model": chosen_model,
+                "prompt": prompt,
+                "api_errors": api_errors,
+                "frame_from_video": False,
+            })
+            log(f"THUMBNAIL_SOURCE=gemini model={chosen_model} path={saved}")
+            return saved
+        except Exception as e:
+            msg = f"{type(e).__name__}: {str(e)[:400]}"
+            api_errors.append(f"gemini image save failed: {msg}")
+            log(f"Gemini image could not be saved ({msg}) — building Pillow backup")
+    frame_note = "frame" if video_path and Path(video_path).exists() else "no-frame"
+
+    saved, meta = build_backup_thumbnail(title, hook_text, out_path, video_path=video_path)
+    meta["api_errors"] = api_errors
+    meta["gemini_error"] = api_errors[-1] if api_errors else None
+    meta["prompt"] = prompt
+    meta["fallback_reason"] = api_errors[-1] if api_errors else "gemini_unavailable"
+    meta["backup_mode"] = f"pillow_{frame_note}"
+    _write_meta(saved, meta)
+    log(f"THUMBNAIL_SOURCE=backup mode=pillow_{frame_note} path={saved} bytes={saved.stat().st_size}")
+    return saved
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Generate a YouTube thumbnail via Gemini (graceful fallback).")
+    ap = argparse.ArgumentParser(description="Generate a strict 1280x720 YouTube thumbnail (Gemini + Pillow backup).")
     ap.add_argument("--title", default="", help="Video title")
     ap.add_argument("--hook", default="", help="Short hook text shown on thumbnail")
     ap.add_argument("--out", default=str(DEFAULT_OUT), help="Output image path (.jpg/.png)")
-    ap.add_argument("--model", default="", help="Gemini/Imagen model override")
+    ap.add_argument("--model", default="", help="Optional image model override (dynamic discovery otherwise)")
+    ap.add_argument("--video", default="", help="Rendered MP4 path for dramatic backup frame")
     args = ap.parse_args(argv)
 
     try:
@@ -287,16 +460,15 @@ def main(argv: list[str] | None = None) -> int:
             hook_text=args.hook,
             out_path=Path(args.out),
             model=(args.model or None),
+            video_path=(Path(args.video) if args.video else None),
         )
-        if out:
-            print(str(out))
-        else:
-            log("no thumbnail produced (graceful exit)")
+        meta = sidecar_meta(out)
+        print(json.dumps({"ok": True, "path": str(out), "meta": meta}, ensure_ascii=False))
         return 0
     except Exception as e:
-        # Never fail the caller / video upload.
-        log(f"unexpected error ({type(e).__name__}: {e}) — skipping thumbnail (graceful exit)")
-        return 0
+        log(f"FATAL thumbnail failure: {type(e).__name__}: {e}")
+        print(json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}"}))
+        return 1
 
 
 if __name__ == "__main__":

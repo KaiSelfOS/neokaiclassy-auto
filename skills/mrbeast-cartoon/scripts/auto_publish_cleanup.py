@@ -40,6 +40,8 @@ import datetime as dt
 import json
 import os
 import re
+import socket
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -48,6 +50,7 @@ import storage_guard as sg
 import youtube_auth as ya
 
 BASE = Path(__file__).resolve().parents[1]
+SCRIPTS = BASE / "scripts"
 OUT = BASE / "output"
 PACKAGES = OUT / "packages"
 AUTH_DIR = BASE / "auth" / "browser_profile"
@@ -57,6 +60,9 @@ LOG_FILE = OUT / "a2z_pipeline.log"
 LATEST_POINTER = PACKAGES / "latest_run.json"
 PLATFORM_ORDER = ["youtube_shorts", "instagram", "facebook"]
 YOUTUBE_SCOPES = list(ya.SCOPES)
+UPLOAD_RETRIES = 3
+VERIFY_RETRIES = 5
+SUMMARY_MD = OUT / "publish_summary.md"
 
 
 class AuthError(RuntimeError):
@@ -133,25 +139,107 @@ def _credentials_from_env(cfg: dict):
 
 
 def _thumb_hook_from_meta(meta: dict) -> str:
+    for key in ("hook", "fresh_hook"):
+        val = str(meta.get(key) or "").strip()
+        if val:
+            return val
     desc = str(meta.get("description") or "")
     m = re.search(r"(?im)^\s*HOOK\s*:\s*(.+?)\s*$", desc)
     if m:
         return m.group(1).strip()
-    return str(meta.get("title") or "LAST TO QUIT WINS")
+    return str(meta.get("title") or "WATCH THIS")
+
+
+def _probe_media(path: Path) -> dict:
+    """Explicit-timeout ffprobe media verification."""
+    info = {"path": str(path), "bytes": 0, "duration": 0.0, "has_video": False,
+            "has_audio": False, "width": None, "height": None, "error": None}
+    try:
+        if path.exists() and path.is_file():
+            info["bytes"] = path.stat().st_size
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries",
+             "format=duration:stream=codec_type,codec_name,width,height",
+             "-of", "json", str(path)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30,
+        )
+        if r.returncode != 0:
+            info["error"] = (r.stderr or "ffprobe failed")[-300:]
+            return info
+        data = json.loads(r.stdout or "{}")
+        info["duration"] = round(float((data.get("format") or {}).get("duration") or 0.0), 3)
+        for st in data.get("streams") or []:
+            if st.get("codec_type") == "video" and not info["has_video"]:
+                info["has_video"] = True
+                info["width"] = st.get("width")
+                info["height"] = st.get("height")
+            if st.get("codec_type") == "audio":
+                info["has_audio"] = True
+    except subprocess.TimeoutExpired:
+        info["error"] = "ffprobe timed out after 30s"
+    except Exception as e:
+        info["error"] = f"{type(e).__name__}: {e}"
+    return info
+
+
+def _validate_video(path: Path, min_duration: float = 5.0, min_bytes: int = 100_000) -> tuple[bool, dict, str]:
+    info = _probe_media(path)
+    if info.get("error"):
+        return False, info, f"ffprobe error: {info['error']}"
+    if info["bytes"] < min_bytes:
+        return False, info, f"file too small ({info['bytes']} bytes < {min_bytes})"
+    if not info["has_video"]:
+        return False, info, "missing video stream"
+    if not info["has_audio"]:
+        return False, info, "missing audio stream"
+    if info["duration"] <= min_duration:
+        return False, info, f"duration too short ({info['duration']}s <= {min_duration}s)"
+    return True, info, "ok"
+
+
+def _write_summary(markdown: str) -> None:
+    """Write compact Markdown report to $GITHUB_STEP_SUMMARY (+ local file)."""
+    text = markdown.rstrip() + "\n"
+    try:
+        SUMMARY_MD.parent.mkdir(parents=True, exist_ok=True)
+        SUMMARY_MD.write_text(text, encoding="utf-8")
+    except Exception as e:
+        plog(f"warn: local summary write failed: {e}")
+    dest = os.environ.get("GITHUB_STEP_SUMMARY")
+    if dest:
+        try:
+            with open(dest, "a", encoding="utf-8") as f:
+                f.write(text)
+        except Exception as e:
+            plog(f"warn: GITHUB_STEP_SUMMARY append failed: {e}")
+
+
+def _read_thumb_meta(image_path: Path) -> dict:
+    sidecar = Path(str(image_path) + ".meta.json")
+    try:
+        return json.loads(sidecar.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
 
 
 def generate_and_upload_youtube_thumbnail(service, video_id: str, meta: dict,
-                                          work_dir: Path | None = None) -> dict | None:
-    """Generate a Gemini thumbnail and set it on YouTube. Never raises fatally."""
+                                          work_dir: Path | None = None,
+                                          video_path: Path | None = None) -> dict:
+    """Generate thumbnail (Gemini dynamic discovery, Pillow backup) and SET it.
+
+    Never hides errors: logs the exact thumbnails().set() status or full API
+    error and warns clearly when the channel lacks custom-thumbnail verification.
+    """
+    result = {
+        "source": "none", "model": None, "path": None, "bytes": 0, "mime": None,
+        "api_status": "not_attempted", "api_error": None,
+        "custom_thumbnail_warning": False, "sidecar": {},
+    }
     if not video_id:
-        plog("thumbnail: no video_id, skipping")
-        return None
-    try:
-        import subprocess as _sp
-        from googleapiclient.http import MediaFileUpload as _MFU
-    except Exception as e:
-        plog(f"thumbnail: missing deps ({e}) — skipping")
-        return None
+        result["api_status"] = "skipped_no_video_id"
+        result["api_error"] = "no video_id"
+        plog("thumbnail: no video_id, cannot generate/upload")
+        return result
     work_dir = Path(work_dir or (OUT / "tmp_thumbs"))
     work_dir.mkdir(parents=True, exist_ok=True)
     out = work_dir / f"thumb_{video_id}.jpg"
@@ -163,40 +251,78 @@ def generate_and_upload_youtube_thumbnail(service, video_id: str, meta: dict,
         "--hook", hook,
         "--out", str(out),
     ]
+    if video_path and Path(video_path).exists():
+        cmd += ["--video", str(video_path)]
     env = os.environ.copy()
     try:
-        r = _sp.run(cmd, capture_output=True, text=True, timeout=180, env=env)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=180, env=env)
         if r.stdout:
-            for line in r.stdout.strip().splitlines()[-6:]:
-                plog(f"thumbnail: {line[:400]}")
+            for line in r.stdout.strip().splitlines()[-8:]:
+                plog(f"thumbnail: {line[:500]}")
         if r.stderr:
-            for line in r.stderr.strip().splitlines()[-3:]:
-                plog(f"thumbnail stderr: {line[:400]}")
+            for line in r.stderr.strip().splitlines()[-4:]:
+                plog(f"thumbnail stderr: {line[:500]}")
+        if r.returncode != 0:
+            result["api_error"] = f"thumb_gen.py exited {r.returncode}: {(r.stderr or '')[-400:]}"
+            plog(f"thumbnail: generator exited {r.returncode} — no silent skip; error={result['api_error']}")
+    except subprocess.TimeoutExpired:
+        result["api_error"] = "thumb_gen.py timed out after 180s"
+        plog(f"thumbnail: {result['api_error']}")
+        return result
     except Exception as e:
-        plog(f"thumbnail: generator failed ({type(e).__name__}: {e}) — skipping")
-        return None
+        result["api_error"] = f"thumb_gen.py failed: {type(e).__name__}: {e}"
+        plog(f"thumbnail: {result['api_error']}")
+        return result
+
     if not out.exists() or out.stat().st_size <= 0:
-        # thumb_gen may have chosen .png
         alt = out.with_suffix(".png")
         if alt.exists() and alt.stat().st_size > 0:
             out = alt
         else:
-            plog("thumbnail: no image produced — skipping (video already uploaded)")
-            return None
+            result["api_error"] = "no thumbnail image produced by thumb_gen.py"
+            plog(f"thumbnail: {result['api_error']}")
+            return result
     size = out.stat().st_size
     if size > 2 * 1024 * 1024:
-        plog(f"thumbnail: file too large ({size} bytes) — skipping")
-        return None
+        result["api_error"] = f"thumbnail too large ({size} bytes > 2MB)"
+        plog(f"thumbnail: {result['api_error']}")
+        return result
+    sidecar = _read_thumb_meta(out)
     mime = "image/png" if out.suffix.lower() == ".png" else "image/jpeg"
+    result.update({
+        "source": sidecar.get("source") or "backup",
+        "model": sidecar.get("model"),
+        "path": str(out),
+        "bytes": size,
+        "mime": mime,
+        "sidecar": sidecar,
+        "generated_at": now_iso(),
+    })
     try:
-        media = _MFU(str(out), mimetype=mime, resumable=False)
-        service.thumbnails().set(videoId=video_id, media_body=media).execute()
-        plog(f"thumbnail: uploaded for video_id={video_id} ({size/1024:.0f} KB)")
-        return {"video_id": video_id, "path": str(out), "bytes": size, "mime": mime}
+        from googleapiclient.http import MediaFileUpload
+        try:
+            media = MediaFileUpload(str(out), mimetype=mime, resumable=False)
+            resp = service.thumbnails().set(videoId=video_id, media_body=media).execute(num_retries=2)
+            result["api_status"] = "uploaded"
+            result["api_response"] = resp if isinstance(resp, dict) else {}
+            plog(f"THUMBNAIL_SET_OK video_id={video_id} source={result['source']} "
+                 f"model={result['model']} bytes={size} mime={mime} response={resp}")
+        except Exception as e:
+            msg = f"{type(e).__name__}: {str(e)}"
+            result["api_status"] = "failed"
+            result["api_error"] = msg[:1200]
+            low = msg.lower()
+            if any(x in low for x in ("403", "forbidden", "custom thumbnail", "not verified", "unverified")):
+                result["custom_thumbnail_warning"] = True
+                plog("thumbnail: WARNING channel may lack custom-thumbnail verification "
+                     f"(YouTube API error: {result['api_error']})")
+            else:
+                plog(f"thumbnail: YouTube thumbnails().set() FAILED: {result['api_error']}")
     except Exception as e:
-        plog(f"thumbnail: YouTube thumbnail upload failed ({type(e).__name__}: {e}) — video already uploaded")
-        return None
-
+        result["api_status"] = "failed"
+        result["api_error"] = f"{type(e).__name__}: {str(e)}"[:1200]
+        plog(f"thumbnail: dependency/import failure: {result['api_error']}")
+    return result
 
 def prepare_youtube_auth() -> dict:
     """Resolve YouTube auth mode and verify credentials.
@@ -267,6 +393,12 @@ def upload_youtube_api(clip: Path, meta: dict, visibility: str, creds=None) -> d
         from googleapiclient.errors import HttpError
     except Exception as e:
         raise ya.YouTubeAuthError(f"google-api-python-client missing: {e}") from e
+    socket.setdefaulttimeout(120)
+
+    clip = Path(clip)
+    ok_video, probe, reason = _validate_video(clip, min_duration=15.0, min_bytes=100_000)
+    if not ok_video:
+        raise RuntimeError(f"pre-upload validation failed for {clip}: {reason}")
 
     service = ya.build_youtube_service(creds)
     body = {
@@ -285,28 +417,88 @@ def upload_youtube_api(clip: Path, meta: dict, visibility: str, creds=None) -> d
     media = MediaFileUpload(str(clip), mimetype="video/mp4", resumable=True, chunksize=8 * 1024 * 1024)
     request = service.videos().insert(part="snippet,status", body=body, media_body=media)
     response = None
-    try:
-        while response is None:
-            status, response = request.next_chunk()
+    transient_retries = 0
+    last_pct = -1
+    while response is None:
+        try:
+            status, response = request.next_chunk(num_retries=2)
+            transient_retries = 0
             if status:
-                plog(f"YouTube API upload progress: {int(status.progress() * 100)}%")
-    except HttpError as e:
-        code = getattr(getattr(e, "resp", None), "status", None)
-        if code in (401,):
-            raise ya.YouTubeAuthError(
-                "token_invalid: YouTube Data API rejected the upload token (401) — "
-                "run: python3 scripts/youtube_auth.py --force"
-            ) from e
-        raise
-    vid = (response or {}).get("id")
-    result = {"method": "youtube_data_api", "video_id": vid,
-              "url": f"https://www.youtube.com/watch?v={vid}", "snippet_title": (response or {}).get("snippet", {}).get("title")}
-    # Auto-generate + upload thumbnail (graceful; never fails the video upload).
-    thumb = generate_and_upload_youtube_thumbnail(service, str(vid or ""), meta)
-    if thumb:
-        result["thumbnail"] = thumb
-    return result
+                pct = int(status.progress() * 100)
+                if pct == 100 or pct >= last_pct + 10:
+                    plog(f"YouTube API upload progress: {pct}%")
+                    last_pct = pct
+        except HttpError as e:
+            code = getattr(getattr(e, "resp", None), "status", None)
+            if code in (401, 403):
+                raise ya.YouTubeAuthError(
+                    f"token_invalid: YouTube Data API rejected the upload (HTTP {code}) — "
+                    "run: python3 scripts/youtube_auth.py --force"
+                ) from e
+            if code in (500, 502, 503, 504) and transient_retries < UPLOAD_RETRIES:
+                transient_retries += 1
+                plog(f"YouTube API upload retry {transient_retries}/{UPLOAD_RETRIES} after HTTP {code}")
+                time.sleep(3 * transient_retries)
+                continue
+            raise RuntimeError(f"YouTube API HttpError {code}: {str(e)[:400]}") from e
+        except Exception as e:
+            if transient_retries < UPLOAD_RETRIES:
+                transient_retries += 1
+                plog(f"YouTube API upload retry {transient_retries}/{UPLOAD_RETRIES} after "
+                     f"{type(e).__name__}: {str(e)[:200]}")
+                time.sleep(3 * transient_retries)
+                continue
+            raise RuntimeError(f"YouTube upload failed: {type(e).__name__}: {str(e)[:400]}") from e
+    vid = str((response or {}).get("id") or "")
+    if not vid:
+        raise RuntimeError("YouTube API returned no video id")
+    url = f"https://www.youtube.com/watch?v={vid}"
+    plog(f"upload [youtube]: API accepted video_id={vid} url={url} — verifying via videos.list …")
 
+    verified_item = None
+    last_err = ""
+    for attempt in range(1, VERIFY_RETRIES + 1):
+        try:
+            check = service.videos().list(part="status,snippet", id=vid).execute(num_retries=2)
+            items = check.get("items") or []
+            if items and items[0].get("id") == vid:
+                verified_item = items[0]
+                break
+            last_err = "video not returned by videos.list"
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {str(e)[:220]}"
+        if attempt < VERIFY_RETRIES:
+            time.sleep(min(2 * attempt, 8))
+    if verified_item is None:
+        raise RuntimeError(f"upload verification failed for video_id={vid}: {last_err}")
+    snippet = verified_item.get("snippet") or {}
+    status_doc = verified_item.get("status") or {}
+    got_title = str(snippet.get("title") or "")
+    upload_status = str(status_doc.get("uploadStatus") or "")
+    privacy = str(status_doc.get("privacyStatus") or "")
+    plog(f"VERIFIED_UPLOAD [youtube]: video_id={vid} title={got_title!r} "
+         f"upload_status={upload_status} privacy={privacy}")
+
+    result = {
+        "method": "youtube_data_api",
+        "verified": True,
+        "verification_method": "videos.list(part=status,snippet)",
+        "video_id": vid,
+        "url": url,
+        "snippet_title": got_title,
+        "upload_status": upload_status,
+        "privacy_status": privacy,
+        "bytes": probe.get("bytes"),
+        "duration": probe.get("duration"),
+        "width": probe.get("width"),
+        "height": probe.get("height"),
+        "uploaded_at": now_iso(),
+    }
+    thumb = generate_and_upload_youtube_thumbnail(
+        service, vid, meta, work_dir=(OUT / "tmp_thumbs"), video_path=clip
+    )
+    result["thumbnail"] = thumb
+    return result
 
 def _launch_ctx(p, headless: bool = True):
     return p.chromium.launch_persistent_context(
@@ -597,7 +789,91 @@ def mark_plan_done(manifest: dict, manifest_path: Path, platform: str, plan: dic
     save_json(manifest_path, manifest)
 
 
-def dry_run_report(manifest: dict, manifest_path: Path, run_dir: Path) -> int:
+def _concept_info(manifest: dict, run_dir: Path) -> dict:
+    """Resolve headline/topic/model metadata for reports."""
+    meta: dict = {}
+    yt_plan = None
+    for plan in ((manifest.get("platforms") or {}).get("youtube_shorts") or {}).get("upload_plan") or []:
+        if plan.get("kind") == "youtube_video":
+            yt_plan = plan
+            break
+    if yt_plan and yt_plan.get("metadata_file"):
+        meta = load_json(run_dir / yt_plan["metadata_file"], {}) or {}
+    fresh = load_json(OUT / "fresh_topic.json", {}) or {}
+    title = str(meta.get("title") or manifest.get("episode_title") or fresh.get("full_title") or fresh.get("title") or "").strip()
+    return {
+        "title": title,
+        "hook": str(meta.get("hook") or manifest.get("fresh_hook") or fresh.get("hook") or "").strip(),
+        "topic_source": str(meta.get("topic_source") or manifest.get("topic_source") or fresh.get("topic_source") or "unknown"),
+        "gemini_model": str(meta.get("gemini_model") or manifest.get("gemini_model") or fresh.get("gemini_model") or "unknown"),
+        "fresh": fresh,
+    }
+
+
+def _dry_run_thumbnail(meta: dict, clip: Path | None, work_dir: Path, tag: str) -> dict:
+    """Generate a thumbnail locally with thumb_gen.py (Gemini + Pillow backup) — no upload."""
+    info = {"source": "none", "model": None, "path": None, "bytes": 0, "error": None, "sidecar": {}}
+    work_dir.mkdir(parents=True, exist_ok=True)
+    out = work_dir / f"dryrun_{tag}_thumb.jpg"
+    if out.exists():
+        try:
+            out.unlink()
+        except Exception:
+            pass
+    hook = _thumb_hook_from_meta(meta)
+    cmd = [
+        sys.executable, str(SCRIPTS / "thumb_gen.py"),
+        "--title", str(meta.get("title") or "Neokaiclassy Challenge"),
+        "--hook", hook,
+        "--out", str(out),
+    ]
+    if clip and clip.exists():
+        cmd += ["--video", str(clip)]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        if r.stdout:
+            for line in r.stdout.strip().splitlines()[-8:]:
+                plog(f"DRY-RUN thumbnail: {line[:500]}")
+        if r.stderr:
+            for line in r.stderr.strip().splitlines()[-4:]:
+                plog(f"DRY-RUN thumbnail stderr: {line[:500]}")
+        if r.returncode != 0:
+            info["error"] = f"thumb_gen.py exited {r.returncode}: {(r.stderr or '')[-400:]}"
+            plog(f"DRY-RUN thumbnail: FAILED {info['error']}")
+            return info
+    except subprocess.TimeoutExpired:
+        info["error"] = "thumb_gen.py timed out after 180s"
+        plog(f"DRY-RUN thumbnail: {info['error']}")
+        return info
+    except Exception as e:
+        info["error"] = f"{type(e).__name__}: {e}"
+        plog(f"DRY-RUN thumbnail: {info['error']}")
+        return info
+    if not out.exists() or out.stat().st_size <= 0:
+        alt = out.with_suffix(".png")
+        if alt.exists() and alt.stat().st_size > 0:
+            out = alt
+        else:
+            info["error"] = "thumb_gen.py produced no output image"
+            plog(f"DRY-RUN thumbnail: {info['error']}")
+            return info
+    sidecar = _read_thumb_meta(out)
+    info.update({
+        "source": sidecar.get("source") or "backup",
+        "model": sidecar.get("model"),
+        "path": str(out),
+        "bytes": out.stat().st_size,
+        "sidecar": sidecar,
+        "error": sidecar.get("gemini_error"),
+    })
+    plog(f"DRY-RUN thumbnail OK: source={info['source']} model={info['model']} "
+         f"bytes={info['bytes']} path={out} error={info['error']}")
+    return info
+
+
+def dry_run_report(manifest: dict, manifest_path: Path, run_dir: Path,
+                   selected: list[str] | None = None) -> int:
+    selected = selected or ["youtube_shorts"]
     day = manifest.get("day")
     plog(f"=== DRY-RUN publish+cleanup | run_id={manifest.get('run_id')} day={day} ===")
     plog(f"manifest: {manifest_path} (package_dry_run={manifest.get('dry_run')})")
@@ -606,7 +882,13 @@ def dry_run_report(manifest: dict, manifest_path: Path, run_dir: Path) -> int:
              "Run platform_creator.py without --dry-run to render publishable clips.")
     media_total = 0
     planned_est = 0.0
+    failures = 0
+    verified: list[dict] = []
+    thumb_info: dict = {"source": "none", "model": None, "error": "not generated"}
+    concept = _concept_info(manifest, run_dir)
     for platform in PLATFORM_ORDER:
+        if platform not in selected:
+            continue
         pkg = (manifest.get("platforms") or {}).get(platform)
         if not pkg:
             continue
@@ -634,6 +916,33 @@ def dry_run_report(manifest: dict, manifest_path: Path, run_dir: Path) -> int:
             else:
                 plog("          media: none (text-only post; JSON/TXT kept)")
             plog(f"          on confirmed upload would delete: {', '.join(media) if media else 'no media'}")
+            if platform == "youtube_shorts" and kind == "youtube_video":
+                if not existing:
+                    failures += 1
+                    plog(f"DRY-RUN [{platform}] {plan.get('id')}: FAIL no rendered clip found "
+                         f"(package_dry_run={manifest.get('dry_run')})")
+                    verified.append({"platform": platform, "ok": False, "reason": "clip missing"})
+                    continue
+                clip = existing[0]
+                ok_video, probe, reason = _validate_video(clip, min_duration=15.0, min_bytes=100_000)
+                plog(f"DRY-RUN ffprobe [{platform}] {clip.name}: ok={ok_video} reason={reason} "
+                     f"duration={probe.get('duration')}s vid={probe.get('width')}x{probe.get('height')} "
+                     f"audio={probe.get('has_audio')} bytes={probe.get('bytes')}")
+                if not ok_video:
+                    failures += 1
+                verified.append({"platform": platform, "ok": ok_video, "reason": reason,
+                                 "probe": probe, "clip": str(clip)})
+                if ok_video:
+                    thumb_info = _dry_run_thumbnail(meta or concept, clip, OUT / "tmp_thumbs", "youtube")
+                    if thumb_info.get("error") and thumb_info.get("source") == "none":
+                        failures += 1
+            elif platform == "youtube_shorts" and existing:
+                clip = existing[0]
+                ok_video, probe, reason = _validate_video(clip, min_duration=5.0, min_bytes=100_000)
+                plog(f"DRY-RUN ffprobe [{platform}] {clip.name}: ok={ok_video} reason={reason}")
+                if not ok_video:
+                    failures += 1
+                verified.append({"platform": platform, "ok": ok_video, "reason": reason, "probe": probe})
     cleanup_prev = sg.cleanup_package_media(run_dir, dry_run=True)
     tmp_prev = sg.cleanup_temp_dirs([sg.TMP_A2Z], dry_run=True)
     info = sg.disk_info()
@@ -656,15 +965,32 @@ def dry_run_report(manifest: dict, manifest_path: Path, run_dir: Path) -> int:
         yt_mode, tok_note = "not_configured", "run scripts/youtube_auth.py"
     plog(f"DRY-RUN auth: youtube_token_file={tok_status.get('path')} [{tok_note}] | "
          f"youtube_api_mode={yt_mode} | browser_profile={'ready' if browser_ok else 'EMPTY'}")
-    if not browser_ok:
-        plog("DRY-RUN auth note: instagram/facebook have no saved social browser session yet — "
-             "real publish will log a clear SKIP line for them and continue with YouTube")
-    elif tok_status.get("present"):
-        plog("DRY-RUN auth note: auth/youtube_token.json is present — YouTube will use the Data API and skip Playwright")
-    plog(f"DRY-RUN result: {'OK (no upload, no deletion)' if manifest_path.exists() else 'MISSING'} | "
+    line = next((v for v in verified if v.get("probe")), None)
+    probe = (line or {}).get("probe") or {}
+    t_ok = thumb_info.get("source") != "none" and not (thumb_info.get("error") and thumb_info.get("source") == "none")
+    status_txt = "PASS" if failures == 0 else "FAIL"
+    md = [
+        "## Neokaiclassy Shorts — dry-run verification",
+        "",
+        "| Field | Value |",
+        "|---|---|",
+        f"| Mode | dry_run=true (no upload, no history mutation) |",
+        f"| Title | {concept.get('title') or '(unknown)'} |",
+        f"| Topic source | {concept.get('topic_source')} |",
+        f"| Gemini model | {concept.get('gemini_model')} |",
+        f"| Clip | {line.get('clip', '(none)') if line else '(none)'} |",
+        f"| Duration | {probe.get('duration', 0)} s |",
+        f"| File size | {round((probe.get('bytes') or 0)/1e6, 2)} MB |",
+        f"| Video/Audio streams | video={probe.get('has_video')} audio={probe.get('has_audio')} |",
+        f"| Thumbnail | source={thumb_info.get('source')} model={thumb_info.get('model')} "
+        f"bytes={thumb_info.get('bytes', 0)} error={thumb_info.get('error')} |",
+        f"| Upload | skipped (dry_run=true) |",
+        f"| Verification | {status_txt} |",
+    ]
+    _write_summary("\n".join(md))
+    plog(f"DRY-RUN result: {status_txt} (no upload, no deletion) | "
          f"free disk {info['free_gb']} GB ({info['free_mb']:.1f} MB)")
-    return 0
-
+    return 0 if failures == 0 else 1
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="A2Z Auto-Publish + immediate Storage Guard cleanup")
@@ -687,9 +1013,6 @@ def main() -> int:
         plog(f"ERROR invalid manifest (no platforms): {manifest_path}")
         return 1
 
-    if args.dry_run:
-        return dry_run_report(manifest, manifest_path, run_dir)
-
     selected = []
     for x in args.platforms.split(","):
         x = x.strip().lower()
@@ -700,6 +1023,9 @@ def main() -> int:
         elif x == "facebook":
             selected.append("facebook")
     selected = [p for p in PLATFORM_ORDER if p in selected]
+
+    if args.dry_run:
+        return dry_run_report(manifest, manifest_path, run_dir, selected)
 
     plog(f"=== PUBLISH START | run_id={manifest.get('run_id')} day={manifest.get('day')} platforms={selected} ===")
     browser_ok = browser_session_ready()
@@ -861,6 +1187,38 @@ def main() -> int:
     save_json(manifest_path, manifest)
     plog(f"=== PUBLISH END | published={published} failures={failures} skipped={skipped} "
          f"youtube_auth_blocked={yt_auth_blocked} free={sg.disk_info()['free_gb']} GB ===")
+
+    # Build the compact Markdown report (also appended to $GITHUB_STEP_SUMMARY).
+    concept = _concept_info(manifest, run_dir)
+    yt_result = None
+    for plan in ((manifest.get("platforms") or {}).get("youtube_shorts") or {}).get("upload_plan") or []:
+        if plan.get("kind") == "youtube_video" and isinstance(plan.get("result"), dict):
+            yt_result = plan["result"]
+            break
+    yt_thumb = (yt_result or {}).get("thumbnail") or {}
+    md = [
+        "## Neokaiclassy Shorts — publish report",
+        "",
+        "| Field | Value |",
+        "|---|---|",
+        "| Mode | shorts / live upload |",
+        f"| Title | {((yt_result or {}).get('snippet_title') or concept.get('title') or '(unknown)')} |",
+        f"| Topic source | {concept.get('topic_source')} |",
+        f"| Gemini model | {concept.get('gemini_model')} |",
+        f"| Duration | {(yt_result or {}).get('duration', 'n/a')} s |",
+        f"| File size | {round(float((yt_result or {}).get('bytes') or 0)/1e6, 2)} MB |",
+        f"| Video ID | {(yt_result or {}).get('video_id', 'n/a')} |",
+        f"| Video URL | {(yt_result or {}).get('url', 'n/a')} |",
+        f"| Thumbnail source | {yt_thumb.get('source', 'n/a')} (model={yt_thumb.get('model')}) |",
+        f"| Thumbnail API status | {yt_thumb.get('api_status', 'n/a')}"
+        + (f" — error: {yt_thumb.get('api_error')}" if yt_thumb.get('api_error') else "")
+        + (" — WARNING: channel may lack custom-thumbnail verification" if yt_thumb.get('custom_thumbnail_warning') else "")
+        + " |",
+        f"| Upload verification | {((yt_result or {}).get('verification_method') or 'n/a')} "
+        f"(verified={((yt_result or {}).get('verified'))}) |",
+        "| History commit | see workflow step below |",
+    ]
+    _write_summary("\n".join(md))
     print(f"PUBLISHED={published} FAILURES={failures} SKIPPED={skipped} MANIFEST={manifest_path}")
     if failures > 0:
         return 1

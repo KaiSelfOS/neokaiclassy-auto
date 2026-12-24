@@ -265,14 +265,15 @@ def render_short(src: Path, start: float, dur: float, cfg, work_dir: Path, out_p
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
         "-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", str(src),
         "-filter_complex", vf, "-map", "[vout]", "-map", "0:a:0",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-r", str(FPS),
+        "-c:v", "libx264", "-preset", "veryfast", "-threads", "0", "-crf", "20", "-r", str(FPS),
         "-c:a", "aac", "-b:a", "160k", "-ar", "48000",
         "-af", f"afade=t=in:st=0:d=0.06,afade=t=out:st={max(0.0, dur-0.25):.2f}:d=0.25",
         "-t", f"{dur:.3f}", "-movflags", "+faststart", str(out_path),
     ]
     log(f"{cfg['name']}: {start:.1f}s + {dur:.1f}s -> {out_path.name}")
     t0 = time.time()
-    r = subprocess.run(cmd, cwd=str(work_dir), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    r = subprocess.run(cmd, cwd=str(work_dir), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       text=True, timeout=300)
     if r.returncode != 0:
         print(r.stdout[-3000:], file=sys.stderr)
         raise RuntimeError(f"ffmpeg failed for {cfg['name']}")
@@ -282,7 +283,7 @@ def render_short(src: Path, start: float, dur: float, cfg, work_dir: Path, out_p
 def probe_duration(path: Path) -> float:
     r = subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=True,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=True, timeout=60,
     )
     return float(r.stdout.strip())
 

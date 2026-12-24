@@ -419,12 +419,24 @@ def select_fresh_story_spine(
     if chosen_idx is None and (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")):
         print(f"[shorts_story] no unused spine left; auto-researching via scripts/fresh_topic.py", flush=True)
         try:
+            cmd = [
+                sys.executable, str(Path(__file__).with_name("fresh_topic.py")),
+                "--kind", "shorts",
+                "--run-id", run_id or f"auto_{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}",
+            ]
+            if os.environ.get("DRY_RUN", "").strip().lower() == "true":
+                cmd.append("--no-history")
             proc = subprocess.run(
-                [sys.executable, str(Path(__file__).with_name("fresh_topic.py")),
-                 "--kind", "shorts", "--run-id", run_id or f"auto_{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}"],
-                cwd=str(STORY_HISTORY_PATH.parent), check=False,
+                cmd, cwd=str(STORY_HISTORY_PATH.parent), check=False,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180,
             )
+            if proc.stdout:
+                for line in proc.stdout.strip().splitlines()[-8:]:
+                    print(f"[shorts_story] {line[:300]}", flush=True)
             ok = proc.returncode == 0
+        except subprocess.TimeoutExpired:
+            print("[shorts_story] auto fresh_topic.py timed out after 180s", flush=True)
+            ok = False
         except Exception as exc:
             print(f"[shorts_story] auto fresh_topic.py error: {exc}", flush=True)
             ok = False

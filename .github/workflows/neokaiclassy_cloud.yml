@@ -3,13 +3,13 @@ name: Neokaiclassy Cloud Pipeline
 on:
   schedule:
     # IST = UTC + 5:30
-    - cron: "15 23 * * *"   # 4:45 AM IST daily  -> Shorts
-    - cron: "15 11 * * *"   # 4:45 PM IST daily  -> Shorts
-    - cron: "0 7 * * *"     # 12:30 PM IST daily -> Long-form
+    - cron: "15 23 * * *"   # 4:45 AM IST daily  -> Shorts ONLY
+    - cron: "15 11 * * *"   # 4:45 PM IST daily  -> Shorts ONLY
+    - cron: "0 7 * * *"     # 12:30 PM IST daily -> Long-form ONLY
   workflow_dispatch:
     inputs:
-      job:
-        description: "Which job to run"
+      mode:
+        description: "Which pipeline to run"
         required: true
         default: "shorts"
         type: choice
@@ -18,13 +18,13 @@ on:
           - longform
           - both
       dry_run:
-        description: "Build/plan only (no YouTube upload, no media deletion)"
+        description: "Full fresh topic + script + render + thumbnail + ffprobe verification, NO upload / NO history mutation"
         required: true
         default: false
         type: boolean
 
 concurrency:
-  group: neokaiclassy-cloud
+  group: neokaiclassy-autopilot
   cancel-in-progress: false
 
 permissions:
@@ -34,45 +34,53 @@ jobs:
   shorts:
     name: Shorts package + publish
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 25
     if: >-
       (github.event_name == 'schedule' && (github.event.schedule == '15 23 * * *' || github.event.schedule == '15 11 * * *'))
-      || (github.event_name == 'workflow_dispatch' && (inputs.job == 'shorts' || inputs.job == 'both'))
+      || (github.event_name == 'workflow_dispatch' && (inputs.mode == 'shorts' || inputs.mode == 'both'))
     env:
-      MODE: ${{ github.event_name == 'schedule' && github.event.schedule == '0 7 * * *' && 'LONGFORM_BLOCKED' || 'SHORTS' }}
+      MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'shorts' }}
       PYTHONUNBUFFERED: "1"
       TZ: Asia/Kolkata
-      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+      DRY_RUN: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) && 'true' || 'false' }}
       PYTHONPATH: ${{ github.workspace }}/skills/mrbeast-cartoon/scripts
       LEMO_ANGLE: swiftshader
     steps:
-      - name: Print detected MODE and schedule
+      - name: Print detected mode, schedule, dry_run and IST timestamp
         shell: bash
         run: |
-          echo "MODE=${MODE}"
           echo "event_name=${{ github.event_name }}"
-          echo "github.event.schedule=${{ github.event.schedule }}"
-          echo "inputs.job=${{ inputs.job }}"
+          echo "schedule=${{ github.event.schedule }}"
+          echo "mode=${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'SHORTS' }}"
+          echo "dry_run=${DRY_RUN}"
+          echo "ist_now=$(TZ=Asia/Kolkata date '+%Y-%m-%d %H:%M:%S %Z (%z)')"
+          echo "MODE=${MODE}"
           if [ "${{ github.event_name }}" = "schedule" ] && [ "${{ github.event.schedule }}" = "0 7 * * *" ]; then
             echo "::error::Long-form cron 0 7 * * * must NOT run Shorts job"
             exit 1
           fi
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            case "${{ github.event.schedule }}" in
+              "15 23 * * *"|"15 11 * * *") ;;
+              *) echo "::error::Unexpected schedule for Shorts: ${{ github.event.schedule }}"; exit 1 ;;
+            esac
+          fi
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
           cache: "pip"
 
       - name: Setup Node (for lemo-opuscar canvas renderer)
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
-          node-version: "20"
+          node-version: "24"
 
       - name: Install system deps (FFmpeg + fonts + fonts.conf)
         run: |
@@ -80,6 +88,7 @@ jobs:
           sudo apt-get install -y ffmpeg fonts-dejavu-core fontconfig
           ffmpeg -version | head -n 1
           python3 --version
+          node --version
 
       - name: Install Python deps
         run: |
@@ -94,6 +103,7 @@ jobs:
           npx playwright-core install chromium --with-deps
 
       - name: Restore YouTube auth from GitHub Secrets (never committed)
+        if: env.DRY_RUN != 'true'
         shell: bash
         env:
           YT_CLIENT_SECRET_JSON: ${{ secrets.YT_CLIENT_SECRET_JSON }}
@@ -112,7 +122,6 @@ jobs:
           auth.mkdir(parents=True, exist_ok=True)
           def write(name, envkey):
               raw = os.environ[envkey]
-              # secret may be raw JSON or base64-ish escaped; accept JSON text
               obj = json.loads(raw)
               p = auth / name
               p.write_text(json.dumps(obj, indent=2, ensure_ascii=False) + "\n", encoding='utf-8')
@@ -123,6 +132,7 @@ jobs:
           PY
 
       - name: Verify YouTube token (refresh + channel check)
+        if: env.DRY_RUN != 'true'
         working-directory: skills/mrbeast-cartoon
         env:
           PYTHONPATH: ${{ github.workspace }}/skills/mrbeast-cartoon/scripts
@@ -142,17 +152,21 @@ jobs:
           print('YOUTUBE AUTH OK')
           PY
 
-      - name: Build Shorts package (config-driven, 1.0x, -14 LUFS, BT.709)
+      - name: Build Shorts package (full fresh topic + script + vertical render)
         working-directory: skills/mrbeast-cartoon
         env:
           PYTHONPATH: ${{ github.workspace }}/skills/mrbeast-cartoon/scripts
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           set -euo pipefail
-          echo "MODE=SHORTS | github.event.schedule=${{ github.event.schedule }} | dry_run=${DRY_RUN}"
+          echo "MODE=SHORTS | event=${{ github.event_name }} | schedule=${{ github.event.schedule }} | dry_run=${DRY_RUN} | ist=$(TZ=Asia/Kolkata date '+%Y-%m-%d %H:%M:%S %Z')"
           # Real fresh research EVERY run with strict duplicate guard against
           # committed output/*history*.json (never offline/hardcoded fallback).
-          python3 scripts/fresh_topic.py --kind shorts
+          if [ "${DRY_RUN}" = "true" ]; then
+            python3 scripts/fresh_topic.py --kind shorts --no-history
+          else
+            python3 scripts/fresh_topic.py --kind shorts
+          fi
           if [ ! -s output/scenes.json ]; then
             echo "output/scenes.json missing — generating fresh scene plan (script-only)..."
             python3 scripts/generate_mrbeast_mission.py --script-only
@@ -162,31 +176,28 @@ jobs:
           SRC=""
           for c in "$PWD/output/final_episode.mp4" "$PWD/output/quality_test_20s.mp4" \
                    "$PWD/output/final_soul_test_35s.mp4" "$PWD/output/mrbeast_challenge_test_35s.mp4"; do
-            if [ -f "$c" ]; then SRC="$c"; break; fi
+            if [ -f "$c" ] && [ "$(stat -c%s "$c")" -gt 100000 ]; then SRC="$c"; break; fi
           done
           if [ -z "$SRC" ]; then
             echo "No source mp4 found; rendering quality-test source (20s) ..."
-            python3 scripts/render_cartoon.py --quality-test --workers 1 || true
+            python3 scripts/render_cartoon.py --quality-test --workers 1
             for c in "$PWD/output/music_brain_test_20s.mp4" "$PWD/output/quality_test_20s.mp4"; do
-              if [ -f "$c" ]; then SRC="$c"; break; fi
+              if [ -f "$c" ] && [ "$(stat -c%s "$c")" -gt 100000 ]; then SRC="$c"; break; fi
             done
           fi
           if [ -z "$SRC" ]; then
-            echo "::error::No source video available for Shorts packaging"
+            echo "::error::No valid source video available for Shorts packaging"
             exit 1
           fi
           SRC="$(realpath "$SRC")"
           echo "Using source: $SRC"
           test -f "$SRC" || { echo "::error::Resolved source missing: $SRC"; exit 1; }
           python3 scripts/platform_creator.py --source "$SRC" --min-free-mb 200 --platforms youtube
-          echo "PACKAGE_DIR=$(python3 - <<'PY'
-          import json
-          p=json.load(open('output/packages/latest_run.json'))
-          print(p['run_dir'])
-          PY
-          )" >> $GITHUB_ENV
+          PACKAGE_DIR="$(python3 -c "import json; p=json.load(open('output/packages/latest_run.json')); print(p.get('run_dir') or p['manifest'].rsplit('/manifest.json', 1)[0])")"
+          test -n "$PACKAGE_DIR" || { echo "::error::Could not resolve package directory"; exit 1; }
+          echo "PACKAGE_DIR=$PACKAGE_DIR" >> "$GITHUB_ENV"
 
-      - name: Upload Shorts to YouTube (skipped when dry_run=true)
+      - name: Upload Shorts to YouTube + verify + thumbnail (skipped when dry_run=true)
         if: env.DRY_RUN != 'true'
         working-directory: skills/mrbeast-cartoon
         env:
@@ -195,13 +206,15 @@ jobs:
         run: |
           python3 scripts/auto_publish_cleanup.py --platforms youtube
 
-      - name: Dry-run publish plan (no upload, no deletion)
+      - name: "Dry-run publish verification: thumbnail + ffprobe (no upload, no deletion)"
         if: env.DRY_RUN == 'true'
         working-directory: skills/mrbeast-cartoon
         env:
           PYTHONPATH: ${{ github.workspace }}/skills/mrbeast-cartoon/scripts
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           python3 scripts/auto_publish_cleanup.py --dry-run --platforms youtube
+          echo "- History commit: skipped (dry_run=true, no history mutation)" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 
       - name: Commit updated story history (prevents repeats)
         # Commit ONLY after a successful real upload, so fresh runners remember
@@ -210,12 +223,12 @@ jobs:
         working-directory: skills/mrbeast-cartoon
         shell: bash
         run: |
-          set -euo pipefail
+          set -uo pipefail
           export GIT_EDITOR=true
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          SAVED="${RUNNER_TEMP:-/tmp}/story_histories"
-          mkdir -p "$SAVED"
+          SAVED="${RUNNER_TEMP:-/tmp}/story_histories_shorts"
+          rm -rf "$SAVED"; mkdir -p "$SAVED"
           found=0
           for f in output/*history*.json; do
             [ -f "$f" ] || continue
@@ -224,27 +237,49 @@ jobs:
           done
           if [ "$found" -eq 0 ]; then
             echo "No story history files generated; skipping commit."
+            echo "- History commit: skipped (no history files)" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
             exit 0
           fi
-          # git pull --rebase requires a clean working tree for tracked files.
-          git ls-files -z 'output/*history*.json' | xargs -0 -r git checkout -- || true
-          # Rebase onto latest main; -X theirs auto-resolves concurrent history edits.
-          git pull --rebase -X theirs origin main
-          for f in "$SAVED"/*; do
-            cp "$f" "output/$(basename "$f")"
+          PUSH_OK=0
+          for attempt in 1 2 3; do
+            echo "history commit attempt ${attempt}/3"
+            git rebase --abort 2>/dev/null || true
+            git checkout -- 'output/*history*.json' 2>/dev/null || true
+            if ! git pull --rebase origin main; then
+              echo "history pull attempt ${attempt} failed; retrying"
+              git rebase --abort 2>/dev/null || true
+              sleep $((attempt * 5))
+              continue
+            fi
+            for f in "$SAVED"/*; do
+              cp "$f" "output/$(basename "$f")"
+            done
+            git add 'output/*history*.json'
+            if git diff --cached --quiet; then
+              echo "No story-history changes to commit."
+              echo "- History commit: skipped (no history changes)" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+              exit 0
+            fi
+            git commit -m "chore: update story history [skip ci]"
+            if git push origin main; then
+              PUSH_OK=1
+              break
+            fi
+            echo "history push attempt ${attempt} failed; retrying"
+            git reset --hard HEAD~1 >/dev/null 2>&1 || true
+            sleep $((attempt * 5))
           done
-          git add output/*history*.json
-          if git diff --cached --quiet; then
-            echo "No story-history changes to commit."
-            exit 0
+          if [ "$PUSH_OK" -ne 1 ]; then
+            echo "::error::Story history commit/push failed after 3 attempts (video upload already succeeded)"
+            echo "- History commit: FAILED after 3 attempts (upload succeeded; history needs manual sync)" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+            exit 1
           fi
-          git commit -m "chore: update story history [skip ci]"
-          git push origin main
           echo "Story history committed and pushed to origin/main"
+          echo "- History commit: success (pushed to origin/main)" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 
-      - name: Upload package manifest/log artifacts (debug)
+      - name: Upload package manifest/log/thumbnail artifacts (debug)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: shorts-cloud-artifacts
           if-no-files-found: ignore
@@ -252,31 +287,42 @@ jobs:
           path: |
             skills/mrbeast-cartoon/output/packages/latest_run.json
             skills/mrbeast-cartoon/output/packages/*/manifest.json
+            skills/mrbeast-cartoon/output/packages/*/youtube/metadata.json
+            skills/mrbeast-cartoon/output/packages/*/youtube/*.spec.json
             skills/mrbeast-cartoon/output/a2z_pipeline.log
+            skills/mrbeast-cartoon/output/publish_summary.md
+            skills/mrbeast-cartoon/output/fresh_topic.json
+            skills/mrbeast-cartoon/output/episode.json
+            skills/mrbeast-cartoon/output/strategy.json
             skills/mrbeast-cartoon/output/shorts_story_history.json
+            skills/mrbeast-cartoon/output/longform_story_history.json
+            skills/mrbeast-cartoon/output/tmp_thumbs/*
+            skills/mrbeast-cartoon/output/packages/*/youtube/*
 
   longform:
     name: Long-form render + publish
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 45
     if: >-
       (github.event_name == 'schedule' && github.event.schedule == '0 7 * * *')
-      || (github.event_name == 'workflow_dispatch' && (inputs.job == 'longform' || inputs.job == 'both'))
+      || (github.event_name == 'workflow_dispatch' && (inputs.mode == 'longform' || inputs.mode == 'both'))
     env:
-      MODE: ${{ github.event_name == 'schedule' && github.event.schedule == '0 7 * * *' && 'LONGFORM' || (github.event_name == 'workflow_dispatch' && (inputs.job == 'longform' || inputs.job == 'both') && 'LONGFORM' || 'NOT_LONGFORM') }}
+      MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'longform' }}
       PYTHONUNBUFFERED: "1"
       TZ: Asia/Kolkata
-      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+      DRY_RUN: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) && 'true' || 'false' }}
       PYTHONPATH: ${{ github.workspace }}/skills/mrbeast-cartoon/scripts
       LEMO_ANGLE: swiftshader
     steps:
-      - name: Print detected MODE and schedule
+      - name: Print detected mode, schedule, dry_run and IST timestamp
         shell: bash
         run: |
-          echo "MODE=${MODE}"
           echo "event_name=${{ github.event_name }}"
-          echo "github.event.schedule=${{ github.event.schedule }}"
-          echo "inputs.job=${{ inputs.job }}"
+          echo "schedule=${{ github.event.schedule }}"
+          echo "mode=${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'LONGFORM' }}"
+          echo "dry_run=${DRY_RUN}"
+          echo "ist_now=$(TZ=Asia/Kolkata date '+%Y-%m-%d %H:%M:%S %Z (%z)')"
+          echo "MODE=${MODE}"
           if [ "${{ github.event_name }}" = "schedule" ] && [ "${{ github.event.schedule }}" != "0 7 * * *" ]; then
             echo "::error::Only cron '0 7 * * *' may run the Long-form job"
             exit 1
@@ -284,26 +330,27 @@ jobs:
           echo "Detected LONGFORM -> scripts/longform_cron.py (Shorts must not run on this schedule)"
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
           cache: "pip"
 
-      - name: Setup Node (for Remotion/long-form renderer)
-        uses: actions/setup-node@v4
+      - name: Setup Node (for Remotion/lemo long-form renderer)
+        uses: actions/setup-node@v6
         with:
-          node-version: "20"
+          node-version: "24"
 
       - name: Install system deps (FFmpeg)
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg fonts-dejavu-core fontconfig
           ffmpeg -version | head -n 1
+          node --version
 
       - name: Install Python deps
         run: |
@@ -325,6 +372,7 @@ jobs:
           npx playwright-core install chromium --with-deps
 
       - name: Restore YouTube auth from GitHub Secrets (never committed)
+        if: env.DRY_RUN != 'true'
         shell: bash
         env:
           YT_CLIENT_SECRET_JSON: ${{ secrets.YT_CLIENT_SECRET_JSON }}
@@ -351,31 +399,31 @@ jobs:
           write('youtube_token.json', 'YT_TOKEN_JSON')
           PY
 
-      - name: Auth check / dry-run (no render, no upload, no deletion)
-        if: env.DRY_RUN == 'true'
-        working-directory: skills/mrbeast-cartoon
-        env:
-          PYTHONPATH: ${{ github.workspace }}/skills/mrbeast-cartoon/scripts
-        run: |
-          python3 scripts/longform_cron.py --dry-run
-
-      - name: Run long-form pipeline (render + upload + verify + cleanup)
-        if: env.DRY_RUN != 'true'
+      - name: Build fresh long-form script + render + verify (full dry-run when dry_run=true)
         working-directory: skills/mrbeast-cartoon
         env:
           PYTHONPATH: ${{ github.workspace }}/skills/mrbeast-cartoon/scripts
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           set -euo pipefail
-          echo "MODE=LONGFORM | github.event.schedule=${{ github.event.schedule }} | dry_run=${DRY_RUN}"
+          echo "MODE=LONGFORM | event=${{ github.event_name }} | schedule=${{ github.event.schedule }} | dry_run=${DRY_RUN} | ist=$(TZ=Asia/Kolkata date '+%Y-%m-%d %H:%M:%S %Z')"
           # Real fresh research EVERY run with strict duplicate guard against
           # committed output/*history*.json (never offline/hardcoded fallback).
-          python3 scripts/fresh_topic.py --kind longform
+          if [ "${DRY_RUN}" = "true" ]; then
+            python3 scripts/fresh_topic.py --kind longform --no-history
+          else
+            python3 scripts/fresh_topic.py --kind longform
+          fi
           if [ ! -s output/scenes.json ]; then
             echo "output/scenes.json missing — generating fresh scene plan (script-only)..."
-            python3 scripts/generate_mrbeast_mission.py --script-only
+            python3 scripts/generate_mrbeast_mission.py --script-only --minutes 8
           fi
-          python3 scripts/longform_cron.py --min-free-mb 1500
+          if [ "${DRY_RUN}" = "true" ]; then
+            python3 scripts/longform_cron.py --dry-run --minutes 8
+            echo "- History commit: skipped (dry_run=true, no history mutation)" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          else
+            python3 scripts/longform_cron.py --minutes 8 --min-free-mb 1500
+          fi
 
       - name: Commit updated story history (prevents repeats)
         # Commit ONLY after a successful real long-form upload.
@@ -383,12 +431,12 @@ jobs:
         working-directory: skills/mrbeast-cartoon
         shell: bash
         run: |
-          set -euo pipefail
+          set -uo pipefail
           export GIT_EDITOR=true
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          SAVED="${RUNNER_TEMP:-/tmp}/story_histories"
-          mkdir -p "$SAVED"
+          SAVED="${RUNNER_TEMP:-/tmp}/story_histories_longform"
+          rm -rf "$SAVED"; mkdir -p "$SAVED"
           found=0
           for f in output/*history*.json; do
             [ -f "$f" ] || continue
@@ -397,25 +445,49 @@ jobs:
           done
           if [ "$found" -eq 0 ]; then
             echo "No story history files generated; skipping commit."
+            echo "- History commit: skipped (no history files)" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
             exit 0
           fi
-          git ls-files -z 'output/*history*.json' | xargs -0 -r git checkout -- || true
-          git pull --rebase -X theirs origin main
-          for f in "$SAVED"/*; do
-            cp "$f" "output/$(basename "$f")"
+          PUSH_OK=0
+          for attempt in 1 2 3; do
+            echo "history commit attempt ${attempt}/3"
+            git rebase --abort 2>/dev/null || true
+            git checkout -- 'output/*history*.json' 2>/dev/null || true
+            if ! git pull --rebase origin main; then
+              echo "history pull attempt ${attempt} failed; retrying"
+              git rebase --abort 2>/dev/null || true
+              sleep $((attempt * 5))
+              continue
+            fi
+            for f in "$SAVED"/*; do
+              cp "$f" "output/$(basename "$f")"
+            done
+            git add 'output/*history*.json'
+            if git diff --cached --quiet; then
+              echo "No story-history changes to commit."
+              echo "- History commit: skipped (no history changes)" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+              exit 0
+            fi
+            git commit -m "chore: update story history [skip ci]"
+            if git push origin main; then
+              PUSH_OK=1
+              break
+            fi
+            echo "history push attempt ${attempt} failed; retrying"
+            git reset --hard HEAD~1 >/dev/null 2>&1 || true
+            sleep $((attempt * 5))
           done
-          git add output/*history*.json
-          if git diff --cached --quiet; then
-            echo "No story-history changes to commit."
-            exit 0
+          if [ "$PUSH_OK" -ne 1 ]; then
+            echo "::error::Story history commit/push failed after 3 attempts (long-form upload already succeeded)"
+            echo "- History commit: FAILED after 3 attempts (upload succeeded; history needs manual sync)" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+            exit 1
           fi
-          git commit -m "chore: update story history [skip ci]"
-          git push origin main
           echo "Story history committed and pushed to origin/main"
+          echo "- History commit: success (pushed to origin/main)" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 
-      - name: Upload longform logs/status artifacts (debug)
+      - name: Upload longform logs/status/thumbnail artifacts (debug)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: longform-cloud-artifacts
           if-no-files-found: ignore
@@ -423,5 +495,14 @@ jobs:
           path: |
             skills/mrbeast-cartoon/output/longform_cron.log
             skills/mrbeast-cartoon/output/longform_cron_status.json
+            skills/mrbeast-cartoon/output/longform_summary.md
             skills/mrbeast-cartoon/output/upload_metadata.txt
             skills/mrbeast-cartoon/output/episode.json
+            skills/mrbeast-cartoon/output/fresh_topic.json
+            skills/mrbeast-cartoon/output/strategy.json
+            skills/mrbeast-cartoon/output/shorts_story_history.json
+            skills/mrbeast-cartoon/output/longform_story_history.json
+            skills/mrbeast-cartoon/output/thumbnail.jpg
+            skills/mrbeast-cartoon/output/thumbnail.png
+            skills/mrbeast-cartoon/output/thumbnail*.meta.json
+            skills/mrbeast-cartoon/output/tmp_thumbs/*

@@ -20,6 +20,7 @@ import json
 import math
 import os
 import random
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -34,6 +35,8 @@ ROOT = BASE.parents[1]
 OUT = BASE / "output"
 FONT = BASE / "assets" / "fonts" / "LilitaOne-Regular.ttf"
 STRATEGY_FILE = OUT / "strategy.json"
+FRESH_TOPIC_FILE = OUT / "fresh_topic.json"
+EPISODE_FILE = OUT / "episode.json"
 
 INK = (8, 9, 13)
 YELLOW = (255, 230, 0)
@@ -327,183 +330,74 @@ def draw_prop_briefcase(canvas: Image.Image, cx=640, cy=928):
 
 
 def build_thumbnail(day: int, topic: str, episode: dict):
-    random.seed(1403 + day)
-    prize = episode.get("final_prize", "$1,000,000")
-    mins = int(round(float(episode.get("minutes", 30))))
-
-    # ── saturated background: cool left, hot right, radial glows ────────────
-    bg = hgrad(W, H, [
-        (0.0, (6, 20, 58)), (0.36, (12, 44, 100)), (0.58, (40, 12, 34)),
-        (0.78, (150, 18, 22)), (1.0, (255, 74, 18)),
-    ]).convert("RGBA")
-    canvas = radial_glow(bg, 1380, 470, 620, (255, 214, 40), 125, blur=70)
-    canvas = radial_glow(canvas, 280, 580, 460, (0, 230, 255), 75, blur=70)
-
-    # sunburst rays from behind the host
-    rays = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    rd = ImageDraw.Draw(rays)
-    cx, cy = 1340, 520
-    for i in range(44):
-        a0 = i * (math.tau / 44)
-        a1 = a0 + (math.tau / 88)
-        col = (255, 255, 255, 26) if i % 2 == 0 else (255, 230, 0, 20)
-        rd.polygon([(cx, cy),
-                    (cx + math.cos(a0) * 2400, cy + math.sin(a0) * 2400),
-                    (cx + math.cos(a1) * 2400, cy + math.sin(a1) * 2400)], fill=col)
-    canvas = Image.alpha_composite(canvas, rays)
-
-    # speed streaks + halftone dots on the left panel
-    fx = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    fd = ImageDraw.Draw(fx)
-    for i in range(26):
-        y = random.randint(20, H - 20)
-        x = random.randint(-200, 450)
-        ln = random.randint(120, 540)
-        col = random.choice([(0, 240, 255, 55), (255, 230, 0, 48), (255, 255, 255, 28)])
-        fd.line([(x, y), (x + ln, y - ln * 0.16)], fill=col, width=random.randint(4, 11))
-    for gy in range(0, H, 44):
-        for gx in range(0, 1080, 44):
-            ox = gx + (22 if (gy // 44) % 2 else 0)
-            k = gy / H
-            r = 3 + 8 * k
-            if gx < 1040:
-                fd.ellipse([ox - r, gy - r, ox + r, gy + r], fill=(255, 255, 255, 20))
-    canvas = Image.alpha_composite(canvas, fx)
-
-    # diagonal hazard stripe footer
-    foot = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    fdd = ImageDraw.Draw(foot)
-    fdd.rectangle([0, H - 58, W, H], fill=(8, 9, 13, 235))
-    for x in range(-80, W + 80, 90):
-        fdd.polygon([(x, H - 58), (x + 40, H - 58), (x + 74, H), (x + 34, H)], fill=(255, 230, 0, 235))
-    fdd.rectangle([0, H - 70, W, H - 58], fill=(255, 230, 0, 255))
-    canvas = Image.alpha_composite(canvas, foot)
-
-    # ── LEFT: day badge + full episode tag ──────────────────────────────────
-    d = ImageDraw.Draw(canvas)
-    # slanted DAY badge
-    d.polygon([(66, 48), (432, 40), (404, 178), (34, 186)], fill=RED, outline=INK)
-    d.line([(66, 48), (432, 40), (404, 178), (34, 186), (66, 48)], fill=INK, width=18, joint="curve")
-    paste_text(canvas, f"DAY {day}", font(116), (226, 110), WHITE, stroke_w=16,
-               shadow=(8, 10), angle=1.5, anchor="mm")
-    # full length tag
-    d = ImageDraw.Draw(canvas)
-    d.polygon([(128, 206), (724, 206), (700, 288), (104, 288)], fill=YELLOW, outline=INK)
-    d.line([(128, 206), (724, 206), (700, 288), (104, 288), (128, 206)], fill=INK, width=14, joint="curve")
-    paste_text(canvas, f"FULL {mins}-MIN EPISODE", font(60), (404, 248), INK, stroke_w=6,
-               stroke_fill=YELLOW, shadow=(0, 0), anchor="mm", max_w=540)
-
-    # ── giant 2-3 word hook ─────────────────────────────────────────────────
-    paste_text(canvas, "BEAT", font(232), (420, 382), YELLOW, stroke_w=28,
-               outline_extra=(255, 130, 0), shadow=(15, 18), angle=-2.5, anchor="mm", max_w=620)
-    paste_text(canvas, "THE PRO!", font(186), (460, 556), WHITE, stroke_w=26,
-               outline_extra=YELLOW, shadow=(15, 18), angle=-2.0, anchor="mm", max_w=780)
-
-    # ── stakes ribbon ───────────────────────────────────────────────────────
-    d = ImageDraw.Draw(canvas)
-    ribbon_y = 706
-    d.polygon([(92, ribbon_y - 62), (842, ribbon_y - 70), (812, ribbon_y + 66), (62, ribbon_y + 74)],
-              fill=GREEN, outline=INK)
-    d.line([(92, ribbon_y - 62), (842, ribbon_y - 70), (812, ribbon_y + 66), (62, ribbon_y + 74),
-            (92, ribbon_y - 62)], fill=INK, width=18, joint="curve")
-    paste_text(canvas, prize, font(98), (452, ribbon_y + 2), YELLOW, stroke_w=14,
-               outline_extra=WHITE, shadow=(8, 10), angle=-1.8, anchor="mm", max_w=620)
-
-    # ── stakes props: countdown stopwatch + cash briefcase ──────────────────
-    draw_prop_stopwatch(canvas, cy=962, r=116)
-    draw_prop_briefcase(canvas, cx=640, cy=976)
-
-    # ── RIGHT: giant expressive animated MrBeast host ───────────────────────
-    host = build_host_layer()
-    host = host.resize((int(host.width * 1.02), int(host.height * 1.02)), Image.LANCZOS)
-    # soft shadow behind host
-    sh = host.split()[3].filter(ImageFilter.GaussianBlur(30))
-    shadow = Image.new("RGBA", host.size, (0, 0, 0, 0))
-    shadow.putalpha(sh.point(lambda a: int(a * 0.55)))
-    canvas.alpha_composite(shadow, (854, 42))
-    canvas.alpha_composite(host, (830, 14))
-
-    # ── top-right NEW EPISODE tag ───────────────────────────────────────────
-    d = ImageDraw.Draw(canvas)
-    d.polygon([(1560, 34), (1888, 26), (1900, 118), (1572, 126)], fill=INK, outline=YELLOW)
-    d.line([(1560, 34), (1888, 26), (1900, 118), (1572, 126), (1560, 34)], fill=YELLOW, width=12, joint="curve")
-    paste_text(canvas, "NEW EPISODE", font(46), (1730, 78), YELLOW, stroke_w=5,
-               stroke_fill=INK, shadow=(0, 0), angle=-1.0, anchor="mm", max_w=320)
-
-    # footer mini label (clear of props)
-    paste_text(canvas, f"MRBEAST STYLE CARTOON  •  DAY {day} FULL EPISODE", font(34),
-               (1204, H - 34), WHITE, stroke_w=5, shadow=(0, 0), anchor="rm", max_w=900)
-
-    # ── contrast/saturation punch + export 1280x720 ─────────────────────────
-    out = canvas.convert("RGB")
-    out = ImageEnhance.Color(out).enhance(1.22)
-    out = ImageEnhance.Contrast(out).enhance(1.10)
-    out = ImageEnhance.Brightness(out).enhance(1.02)
-    out = out.resize((EXPORT_W, EXPORT_H), Image.LANCZOS)
-    out = out.filter(ImageFilter.UnsharpMask(radius=1.6, percent=115, threshold=2))
-    thumb_path = OUT / "thumbnail.jpg"
-    out.save(thumb_path, quality=94, subsampling=0, optimize=True)
-    return thumb_path
-
+    """Generate the 1280x720 thumbnail via dynamic thumb_gen (Gemini + Pillow backup)."""
+    import thumb_gen
+    title = str(episode.get("title") or f"Day {day}: {topic}").strip()
+    hook = str(episode.get("hook") or (episode.get("hooks") or [""])[0] or title).strip()
+    video = OUT / "final_episode.mp4"
+    return thumb_gen.generate_thumbnail(
+        title=title,
+        hook_text=hook,
+        out_path=OUT / "thumbnail.jpg",
+        video_path=(video if video.exists() and video.stat().st_size > 100_000 else None),
+    )
 
 # ── copy + metadata ─────────────────────────────────────────────────────────
 def build_copy(day: int, topic: str, episode: dict):
-    prize = episode["final_prize"]
-    mins = int(round(float(episode["minutes"])))
-    dur_label = episode["duration_label"]
-    chapters = episode["youtube_chapters"]
-    chapters_txt = "\n".join(chapters)
-    hook_line = "I'm Kai — animating EVERY MrBeast challenge until he meets me!"
-    yt_title = f"Day {day}: Beat The Pro, Win {prize}! (Full {mins}-Min MrBeast Challenge Cartoon)"
+    prize = episode.get("final_prize") or "$50,000"
+    mins = int(round(float(episode.get("minutes") or episode.get("target_minutes") or 8)))
+    dur_label = episode.get("duration_label") or f"{mins}:00"
+    chapters = episode.get("chapters") or []
+    youtube_chapters = episode.get("youtube_chapters") or []
+    chapters_txt = "\n".join(youtube_chapters)
+    hooks = [str(h).strip() for h in (episode.get("hooks") or []) if str(h).strip()]
+    if not hooks:
+        hooks = [str(episode.get("hook") or "").strip()] if episode.get("hook") else []
+    while len(hooks) < 3:
+        hooks.append(f"I turned {topic} into a {prize} challenge!")
+    hook_line = hooks[0]
+    yt_title = str(episode.get("title") or f"Day {day}: {topic}").strip()[:100]
 
-    hooks = episode.get("short_hooks", {})
-    h1 = " ".join(hooks.get("short_1", ["BEAT THE PRO!", f"WIN {prize}!"]))
-    h2 = " ".join(hooks.get("short_2", ["PLOT TWIST!", "NO WAY!"]))
-    h3 = " ".join(hooks.get("short_3", ["CASH MOUNTAIN!", f"{prize} FINALE!"]))
     short_titles = [
-        f"{h1} 😱 #shorts",
-        f"{h2} 😱 #shorts",
-        f"{h3} 💸 #shorts",
+        f"{hooks[0]} 😱 #shorts",
+        f"{hooks[1]} 😱 #shorts",
+        f"{hooks[2]} 💸 #shorts",
     ]
+    short_titles = [re.sub(r"\s+", " ", t).strip()[:100] for t in short_titles]
 
-    ch_titles = [c["title"] for c in episode["chapters"]]
     twist_lines = [f"{m['timestamp']} {m['label']}" for m in episode.get("key_moments", [])[:12]]
-    yt_desc = f"""Day {day} of animating EVERY MrBeast challenge until MrBeast actually meets me! 🔥
-Today's challenge: {topic}
+    base_desc = str(episode.get("description") or "").strip()
+    if not base_desc:
+        base_desc = (
+            f"{hook_line} A brand-new {prize} animated challenge: {topic}, "
+            f"with a shocking twist and {len(chapters) or 1} escalating chapters."
+        )
+    chapter_block = ""
+    if chapters_txt:
+        chapter_block = f"\n\n⏱️ CHAPTERS\n{chapters_txt}"
+    twist_block = ""
+    if twist_lines:
+        twist_block = f"\n\n😱 KEY TWISTS\n" + "\n".join(twist_lines)
+    yt_desc = (
+        f"{base_desc}{chapter_block}{twist_block}\n\n"
+        f"🏆 Subscribe + tag @MrBeast in the comments so he sees this animation!\n"
+        f"🎬 Animated by Kai (KAIVORLO GAMING × neokaiclassy)\n\n"
+        f"#MrBeast #Animation #Neokaiclassy #Kai #Shorts"
+    )
 
-A rookie goes head-to-head with a pro legend across {len(ch_titles)} insane chapters for {prize}. Escalating rounds, glue floors, laser vaults, moving mazes, a fake bell, robot relays, a cash volcano... and a brand-new twist in every single chapter!
-Full episode length: {dur_label} ({mins}+ minutes of animated MrBeast-style chaos).
-
-⏱️ CHAPTERS
-{chapters_txt}
-
-😱 KEY TWISTS
-{chr(10).join(twist_lines) if twist_lines else "Plot twists in every chapter!"}
-
-🏆 Subscribe + tag @MrBeast in the comments so he sees this animation!
-💼 Business / collabs: My boss Kai is busy animating — DM @kaivorlo on Instagram or email neokaiclassy@gmail.com
-🎬 Animated by Kai (KAIVORLO GAMING × neokaiclassy)
-
-#MrBeast #Animation #Neokaiclassy #Kai #Shorts"""
-
-    ig_caption = f"""Day {day} of animating EVERY @mrbeast video until MrBeast meets me! 🔥🎬
-
-I'm Kai, and today I turned "{topic}" into a FULL {mins}-minute MrBeast-style cartoon: {len(ch_titles)} chapters, escalating rounds, and a {prize} prize on the line. Glue floor traps, laser vaults, fake bells, cash volcanoes... and a new plot twist in every chapter! 😱💸
-
-Chapters:
-{chr(10).join(f"• {c['title']} ({c['stake']})" for c in episode['chapters'])}
-
-Watch till the final chapter for the twist! 👇
-
-Tag @mrbeast in the comments so he sees this!
-💼 My boss is busy building the next episode — DM us or email (neokaiclassy@gmail.com) for collabs, sponsors & custom animations!
-
-#mrbeast #mrbeastchallenge #animation #cartoon #kai #kaivorlogaming #neokaiclassy #viralreels #reels #animated"""
+    ig_caption = (
+        f"{hook_line}\n\n"
+        f"Today I turned \"{topic}\" into a FULL {mins}-minute MrBeast-style cartoon "
+        f"with {len(chapters) or 1} chapters and a {prize} prize on the line. 😱💸\n\n"
+        f"Watch till the final chapter for the twist! 👇\n\n"
+        f"Tag @mrbeast in the comments so he sees this!\n"
+        f"#mrbeast #mrbeastchallenge #animation #cartoon #kai #neokaiclassy"
+    )
 
     shorts_block = f"""SHORTS (post 1 per day)
-1. short_1.mp4 — {h1} (hook + opening chapter)
-2. short_2.mp4 — {h2} (mid-episode twist burst)
-3. short_3.mp4 — {h3} (finale + CTA)"""
+1. short_1.mp4 — {hooks[0]} (hook + opening chapter)
+2. short_2.mp4 — {hooks[1]} (mid-episode twist burst)
+3. short_3.mp4 — {hooks[2]} (finale + payoff)"""
 
     social = f"""=== YOUTUBE TITLE ===
 {yt_title}
@@ -523,10 +417,14 @@ Tag @mrbeast in the comments so he sees this!
 """
     (OUT / "social_captions_ready.txt").write_text(social, encoding="utf-8")
 
-    has_auth = (BASE / "auth" / "browser_profile").exists() and any((BASE / "auth" / "browser_profile").iterdir())
-    status = ("Auth profile found — run scripts/multi_platform_upload.py to publish."
-              if has_auth else
-              "Pending one-time social login in auth/browser_profile. Run scripts/multi_platform_upload.py to queue/upload.")
+    tags = [str(t).strip() for t in (episode.get("tags") or []) if str(t).strip()]
+    if len(tags) < 5:
+        tags = list(dict.fromkeys(tags + [
+            "mrbeast cartoon", "mrbeast challenge", "animated challenge",
+            "mrbeast style animation", "full episode", "kai", "kaivorlogaming",
+            "neokaiclassy", f"day {day}",
+        ]))
+    tags_txt = ", ".join(tags[:15])
     meta = f"""LONG VIDEO
 Title: {yt_title}
 File: final_episode.mp4
@@ -535,12 +433,14 @@ Episode Plan: episode.json
 Category: Entertainment
 Audience: Not made for kids
 Language: English
-Duration: {dur_label} ({round(float(episode['duration']), 1)}s), 1920x1080, 30 fps
+Duration: {dur_label} ({round(float(episode.get('duration') or 0), 1)}s), 1920x1080, 30 fps
 Chapters ({len(chapters)}):
 {chapters_txt}
 Description: {yt_desc}
 
-Tags: mrbeast cartoon, mrbeast challenge, beat the pro, {prize.lower()} challenge, animated challenge, funny cartoon, mrbeast style animation, full episode, kai, kaivorlogaming, neokaiclassy, day {day}
+Tags: {tags_txt}
+
+HOOK: {hook_line}
 
 SHORTS
 {short_titles[0]}
@@ -550,44 +450,123 @@ SHORTS
 {shorts_block}
 
 HOOKS:
-1. {hook_line} Today: 1 pro vs a rookie for {prize}!
-2. {hook_line} {h2}
-3. {hook_line} {h3}
-
-UPLOAD STATUS: {status}
+1. {hooks[0]}
+2. {hooks[1]}
+3. {hooks[2]}
 """
     (OUT / "upload_metadata.txt").write_text(meta, encoding="utf-8")
     return OUT / "social_captions_ready.txt", OUT / "upload_metadata.txt", short_titles
 
-
 def copy_outputs(paths):
-    targets = [ROOT / "outputs", Path("/sdcard/Download/KaiCartoon")]
-    for dst_dir in targets:
-        try:
-            if dst_dir.exists() and os.access(dst_dir, os.W_OK):
-                for p in paths:
-                    shutil.copy2(p, dst_dir / p.name)
-                print(f"[copy] -> {dst_dir}")
-            else:
-                print(f"[skip copy] {dst_dir} not writable/present")
-        except Exception as e:
-            print(f"[warn] copy to {dst_dir} failed: {e}")
+    """Storage Guard: keep a single canonical copy in output/, no mirror copies."""
+    names = ", ".join(Path(p).name for p in paths)
+    print(f"[storage guard] single copy kept in {OUT} ({names}); skipping mirror copies to outputs/ and /sdcard/Download/KaiCartoon")
+
+def _load_json_file(path: Path, default):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, type(default)) else default
+    except Exception:
+        return default
+
+
+def _merge_fresh_concept(scenes: list[dict], episode: dict, fresh: dict, prev_episode: dict,
+                         strategy: dict, topic: str, day: int) -> tuple[list[dict], dict]:
+    """Preserve the Gemini fresh concept (title/hooks/spine/description/tags) in the plan."""
+    concept_title = (
+        str(fresh.get("full_title") or "").strip()
+        or str(fresh.get("title") or "").strip()
+        or str(prev_episode.get("title") or "").strip()
+        or str(strategy.get("next_title") or "").strip()
+    )
+    if concept_title and concept_title.lower().startswith("day "):
+        pass
+    hooks = [str(h).strip() for h in (fresh.get("hooks") or []) if str(h).strip()]
+    if not hooks:
+        hooks = [str(h).strip() for h in (prev_episode.get("hooks") or []) if str(h).strip()]
+    if not hooks:
+        hooks = [str(h).strip() for h in (strategy.get("next_hooks") or strategy.get("hooks") or []) if str(h).strip()]
+    hook = str(fresh.get("hook") or prev_episode.get("hook") or strategy.get("next_hook")
+               or (hooks[0] if hooks else "")).strip()
+    if hook and hook not in hooks:
+        hooks.insert(0, hook)
+    if not hooks and hook:
+        hooks = [hook]
+    prize = str(fresh.get("prize") or prev_episode.get("final_prize") or episode.get("final_prize") or "$50,000")
+    twist = str(fresh.get("twist") or prev_episode.get("twist") or "").strip()
+    description = str(fresh.get("description") or prev_episode.get("description") or "").strip()
+    tags = fresh.get("tags") or prev_episode.get("tags") or strategy.get("next_tags") or []
+    tags = [str(t).strip() for t in tags if str(t).strip()]
+
+    if concept_title:
+        episode["title"] = concept_title
+    episode["topic"] = topic
+    episode["final_prize"] = prize
+    episode["hook"] = hook or episode.get("hook") or ""
+    episode["hooks"] = hooks or ([hook] if hook else [])
+    episode["description"] = description
+    episode["tags"] = tags
+    episode["twist"] = twist
+    episode["gemini_model"] = fresh.get("gemini_model") or strategy.get("gemini_model")
+    episode["topic_source"] = fresh.get("topic_source") or strategy.get("topic_source")
+    episode["fresh_source"] = fresh.get("source") or strategy.get("research_source")
+    if hooks:
+        episode["short_hooks"] = {
+            "short_1": [hooks[0]],
+            "short_2": [hooks[1] if len(hooks) > 1 else (twist or "PLOT TWIST!")],
+            "short_3": [hooks[2] if len(hooks) > 2 else hook or prize],
+        }
+    # Overlay the Gemini-written opening beats onto the first chapter's canvas beats
+    # so the rendered long-form script actually tells the freshly researched story.
+    spine = fresh.get("spine") if isinstance(fresh.get("spine"), dict) else {}
+    story_lines = spine.get("lines") or fresh.get("lines") or []
+    canvas_ids = [i for i, b in enumerate(scenes) if b.get("kind", "canvas") != "card"]
+    for i, line in enumerate(story_lines[: min(12, len(canvas_ids))]):
+        if not isinstance(line, dict):
+            continue
+        text = str(line.get("text") or "").strip()
+        if not text:
+            continue
+        b = scenes[canvas_ids[i]]
+        b["narration"] = text
+        role = str(line.get("role") or "").strip().upper()
+        if role:
+            b["callout"] = role
+    # Keep chapter metadata aligned with the fresh prize.
+    chapters = episode.get("chapters") or []
+    if chapters and prize:
+        chapters[-1]["stake"] = prize
+        if episode.get("youtube_chapters"):
+            episode["youtube_chapters"][-1] = f"{chapters[-1].get('start_label') or ''} {chapters[-1].get('title', '')} - {prize} stake!".strip()
+    return scenes, episode
 
 
 def build_mission_kit(target_minutes: float | None = None, force_day: int | None = None,
                       script_only: bool = False):
-    strat = json.loads(STRATEGY_FILE.read_text(encoding="utf-8")) if STRATEGY_FILE.exists() else {}
-    day = int(force_day if force_day is not None else strat.get("mission_day", 3))
-    topic = strat.get("next_topic", "Beat Professional Athlete, Win $100,000")
-    minutes = float(target_minutes if target_minutes is not None else strat.get("episode_minutes", 30))
+    strat = _load_json_file(STRATEGY_FILE, {})
+    fresh = _load_json_file(FRESH_TOPIC_FILE, {})
+    prev_episode = _load_json_file(EPISODE_FILE, {})
+    day = int(force_day if force_day is not None else (
+        strat.get("mission_day") or prev_episode.get("day") or strat.get("active_episode", {}).get("day") or 3
+    ))
+    topic = str(
+        fresh.get("topic") or prev_episode.get("topic") or strat.get("next_topic")
+        or strat.get("active_episode", {}).get("topic") or "Fresh Challenge"
+    ).strip()
+    minutes = float(target_minutes if target_minutes is not None else (
+        strat.get("episode_minutes") or prev_episode.get("target_minutes") or 8
+    ))
 
     OUT.mkdir(parents=True, exist_ok=True)
     built = build_episode(day, minutes)
     scenes, episode = built["scenes"], built["episode"]
+    scenes, episode = _merge_fresh_concept(scenes, episode, fresh, prev_episode, strat, topic, day)
     (OUT / "scenes.json").write_text(json.dumps(scenes, ensure_ascii=False, indent=1), encoding="utf-8")
     (OUT / "episode.json").write_text(json.dumps(episode, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"[EPISODE PLAN] Day {day} — {episode['duration_label']} ({episode['minutes']} min), "
           f"{episode['total_beats']} beats, {episode['chapter_count']} chapters, final prize {episode['final_prize']}")
+    print(f"[EPISODE CONCEPT] title={episode.get('title')!r} topic={topic!r} "
+          f"model={episode.get('gemini_model')} source={episode.get('topic_source')}")
     for ch in episode["chapters"]:
         print(f"  ch{ch['index']:02d} {ch['start']/60:5.2f}-{ch['end']/60:5.2f} min  "
               f"{ch['title']}  ({ch['stake']}, {ch['rounds']} rounds)")
@@ -605,11 +584,10 @@ def build_mission_kit(target_minutes: float | None = None, force_day: int | None
     copy_outputs([thumb, social, meta, OUT / "episode.json"])
     return scenes, episode
 
-
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Build dynamic MrBeast full-episode plan + thumbnail kit")
     ap.add_argument("--minutes", type=float, default=None,
-                    help="target full-episode minutes (default: strategy episode_minutes or 30)")
+                    help="target full-episode minutes (default: strategy episode_minutes or 8)")
     ap.add_argument("--day", type=int, default=None, help="override mission day")
     ap.add_argument("--script-only", action="store_true",
                     help="only rebuild output/scenes.json + output/episode.json (skip thumbnail/copy)")

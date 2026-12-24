@@ -28,6 +28,7 @@ skills/mrbeast-cartoon/auth/
 # Generated media / temp (keep small JSON history tracked explicitly)
 skills/mrbeast-cartoon/output/*
 !skills/mrbeast-cartoon/output/shorts_story_history.json
+!skills/mrbeast-cartoon/output/longform_story_history.json
 outputs/*
 !outputs/.gitkeep
 

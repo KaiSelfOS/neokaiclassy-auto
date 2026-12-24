@@ -473,7 +473,7 @@ def render_vertical_clip(src: Path, start: float, dur: float, out_path: Path,
     cmd += ["-t", f"{dur:.3f}", "-movflags", "+faststart", str(out_path)]
     log(f"rendering 9:16 clip {out_path.name}: {start:.1f}s + {dur:.1f}s @720x1280 crf{crf} ...")
     t0 = time.time()
-    r = subprocess.run(cmd, cwd=str(work_dir), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=900)
+    r = subprocess.run(cmd, cwd=str(work_dir), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=420)
     if r.returncode != 0:
         raise RuntimeError(f"ffmpeg failed for {out_path.name}: {(r.stderr or '')[-1200:]}")
     info = probe_media(out_path)
@@ -606,7 +606,11 @@ def build_content(strategy: dict, episode: dict, style_cfg: dict | None = None) 
     clean_title = re.sub(r"^Day\s+\d+:\s*", "", raw_title, flags=re.I).strip() or raw_title
     prize = str(episode.get("final_prize") or active.get("final_prize") or "$1,000,000")
     chapters = episode.get("chapters") or []
-    twists = [str(c.get("twist")) for c in chapters if c.get("twist")]
+    # Prefer the freshly generated Gemini twist so copy never contradicts the fresh story.
+    fresh_twist = str(episode.get("twist") or "").strip()
+    twists = [fresh_twist] if fresh_twist else []
+    if not twists:
+        twists = [str(c.get("twist")) for c in chapters if c.get("twist")]
     if not twists:
         twists = [str(m.get("label")) for m in (episode.get("key_moments") or []) if m.get("label")]
     if not twists:
@@ -643,10 +647,22 @@ def build_content(strategy: dict, episode: dict, style_cfg: dict | None = None) 
     retention = strategy.get("retention_rules") or {}
     rules = retention.get("rules") or strategy.get("self_correction_rules") or []
     handle = "@kaivorlogaming"
+    fresh_title = str(episode.get("title") or active.get("title") or strategy.get("next_title") or raw_title)
+    fresh_hook = str(episode.get("hook") or strategy.get("next_hook") or (hooks[0] if hooks else ""))
+    fresh_hooks = episode.get("hooks") or strategy.get("next_hooks") or hooks
+    fresh_description = str(episode.get("description") or strategy.get("next_description") or "")
+    fresh_tags = [str(t).strip() for t in (episode.get("tags") or strategy.get("next_tags") or []) if str(t).strip()]
     return {
         "day": day,
         "raw_title": raw_title,
         "clean_title": clean_title,
+        "fresh_title": fresh_title,
+        "fresh_hook": fresh_hook,
+        "fresh_hooks": [str(h) for h in (fresh_hooks or []) if str(h).strip()],
+        "fresh_description": fresh_description,
+        "fresh_tags": fresh_tags,
+        "gemini_model": episode.get("gemini_model") or strategy.get("gemini_model"),
+        "topic_source": episode.get("topic_source") or strategy.get("topic_source"),
         "topic": topic,
         "prize": prize,
         "chapters": chapters,
@@ -674,25 +690,49 @@ def build_packages_copy(content: dict, strategy: dict) -> dict:
     hashtags = build_hashtags(day)
     top_topic = content["topic"]
 
-    yt_title = build_yt_title({}, hooks, prize, day)
+    fresh_title = clean_hook(content.get("fresh_title") or "").strip()
+    yt_title = ""
+    if fresh_title:
+        tclean = re.sub(r"^Day\s+\d+:\s*", "", fresh_title, flags=re.I).strip()
+        tclean = re.sub(r"\s*#Shorts?\s*$", "", tclean, flags=re.I).strip()
+        cand = tclean if "#Shorts" in tclean else f"{tclean} #Shorts"
+        cand = re.sub(r"\s+", " ", cand)
+        if len(cand) <= 59:
+            yt_title = cand
+    if not yt_title:
+        yt_title = build_yt_title({}, hooks, prize, day)
     h0_core = h0.rstrip(".")
+    fresh_hook = content.get("fresh_hook") or h0
+    fresh_desc = content.get("fresh_description") or ""
     # ---- YouTube Shorts ----
-    yt_desc = (
-        f"{h0} {prize} is on the line — and the first turn hits fast. 😱\n"
-        f"Day {day} of animating EVERY MrBeast challenge until he meets me! Today: {top_topic}.\n\n"
-        f"One rookie. One pro. {n_ch} escalating chapters, trap doors, moving walls and a {prize} finale "
-        f"that changes everything. The last line is the one I still think about.\n\n"
-        f"⏱️ 0:00 {h0} — the challenge starts\n"
-        f"⚡ Mid-video: {', '.join(content['twists'][1:4]).lower()}\n"
-        f"💥 Finale: {twist_last}\n\n"
-        f"💬 Comment your favorite twist and tag @MrBeast so he sees it!\n"
-        f"Follow along for Day {day + 1} if you want to see what happens next.\n"
-        f"💼 Collabs: DM {content['handle']} or email neokaiclassy@gmail.com\n"
-        f"🎬 Animated by Kai (KAIVORLO GAMING × neokaiclassy)\n\n"
-        f"{' '.join(hashtags['youtube'])}"
-    )
+    if fresh_desc:
+        yt_desc = (
+            f"{fresh_desc}\n\n"
+            f"⚡ Today's challenge: {top_topic} — {n_ch} chapters, {len(content['twists'])} twists, one {prize} finale.\n"
+            f"💥 Finale twist: {twist_last}\n\n"
+            f"💬 Comment your favorite twist and tag @MrBeast so he sees it!\n"
+            f"Follow along for Day {day + 1} if you want to see what happens next.\n"
+            f"💼 Collabs: DM {content['handle']} or email neokaiclassy@gmail.com\n"
+            f"🎬 Animated by Kai (KAIVORLO GAMING × neokaiclassy)\n\n"
+            f"{' '.join(hashtags['youtube'])}"
+        )
+    else:
+        yt_desc = (
+            f"{h0} {prize} is on the line — and the first turn hits fast. 😱\n"
+            f"Day {day} of animating EVERY MrBeast challenge until he meets me! Today: {top_topic}.\n\n"
+            f"One rookie. One pro. {n_ch} escalating chapters, trap doors, moving walls and a {prize} finale "
+            f"that changes everything. The last line is the one I still think about.\n\n"
+            f"⏱️ 0:00 {h0} — the challenge starts\n"
+            f"⚡ Mid-video: {', '.join(content['twists'][1:4]).lower()}\n"
+            f"💥 Finale: {twist_last}\n\n"
+            f"💬 Comment your favorite twist and tag @MrBeast so he sees it!\n"
+            f"Follow along for Day {day + 1} if you want to see what happens next.\n"
+            f"💼 Collabs: DM {content['handle']} or email neokaiclassy@gmail.com\n"
+            f"🎬 Animated by Kai (KAIVORLO GAMING × neokaiclassy)\n\n"
+            f"{' '.join(hashtags['youtube'])}"
+        )
     topic_tags = [w.lower() for w in re.findall(r"[A-Za-z]{4,}", content["topic"])][:4]
-    yt_tags = [
+    yt_tags = list(content.get("fresh_tags") or []) + [
         "mrbeast", "mrbeast challenge", "animated cartoon", "mrbeast style animation",
         "animated story", f"{prize} challenge", "mrbeast animation", "cartoon challenge",
         "kai animation", "kaivorlogaming", "neokaiclassy", "emotional story",
@@ -704,6 +744,7 @@ def build_packages_copy(content: dict, strategy: dict) -> dict:
         "format": "shorts",
         "title": yt_title,
         "title_length": len(yt_title),
+        "hook": fresh_hook,
         "description": yt_desc,
         "tags": yt_tags,
         "hashtags": hashtags["youtube"],
@@ -711,6 +752,8 @@ def build_packages_copy(content: dict, strategy: dict) -> dict:
         "category_id": "24",
         "made_for_kids": False,
         "language": "en",
+        "gemini_model": content.get("gemini_model"),
+        "topic_source": content.get("topic_source"),
         "retention_notes": content["rules"][:4],
     }
 
@@ -958,10 +1001,11 @@ def main() -> int:
     # and produced StoryPolicyError on the 2nd platform. Generate once, record
     # history once, then reuse the exact same story for every platform variant.
     shared_story = None
+    dry_run_env = os.environ.get("DRY_RUN", "").strip().lower() == "true"
     if not args.dry_run and not args.legacy_clips and planned_clips:
         shared_story = ss.generate_emotional_story(
             strategy, episode, platform=selected_platforms[0], config=style_cfg,
-            target_duration=style_target, record_history=True, run_id=run_id,
+            target_duration=style_target, record_history=not dry_run_env, run_id=run_id,
         )
         log(f"shared package story: spine={shared_story['spine']} hook=\"{shared_story['hook']}\" "
             f"platforms={','.join(selected_platforms)}")
@@ -1162,6 +1206,9 @@ def main() -> int:
         "day": day,
         "episode_title": content["raw_title"],
         "topic": content["topic"],
+        "gemini_model": content.get("gemini_model"),
+        "topic_source": content.get("topic_source"),
+        "fresh_hook": content.get("fresh_hook"),
         "strategy_updated_at": strategy.get("updated_at"),
         "strategy_next_topic": strategy.get("next_topic"),
         "source": {
@@ -1199,6 +1246,7 @@ def main() -> int:
     LATEST_POINTER.parent.mkdir(parents=True, exist_ok=True)
     LATEST_POINTER.write_text(json.dumps({
         "run_id": run_id,
+        "run_dir": str(run_dir),
         "manifest": str(run_dir / "manifest.json"),
         "dry_run": bool(args.dry_run),
         "updated_at": now_iso(),

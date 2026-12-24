@@ -254,22 +254,30 @@ def probe_audio(path) -> dict:
 
 
 def measure_lufs(path) -> float | None:
-    r = subprocess.run(
-        ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path),
-         "-filter_complex", "ebur128=peak=true", "-f", "null", "-"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-    )
+    try:
+        r = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path),
+             "-filter_complex", "ebur128=peak=true", "-f", "null", "-"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=180,
+        )
+    except subprocess.TimeoutExpired:
+        _log(f"measure_lufs timed out for {path}")
+        return None
     matches = re.findall(r"I:\s+(-?\d+(?:\.\d+)?)\s+LUFS", r.stderr)
     return float(matches[-1]) if matches else None
 
 
 def measure_lufs_peak(path) -> tuple[float | None, float | None]:
     """Return (integrated LUFS, true peak dBFS) for an audio file."""
-    r = subprocess.run(
-        ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path),
-         "-filter_complex", "ebur128=peak=true", "-f", "null", "-"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-    )
+    try:
+        r = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path),
+             "-filter_complex", "ebur128=peak=true", "-f", "null", "-"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=180,
+        )
+    except subprocess.TimeoutExpired:
+        _log(f"measure_lufs_peak timed out for {path}")
+        return (None, None)
     lufs = re.findall(r"I:\s+(-?\d+(?:\.\d+)?)\s+LUFS", r.stderr)
     peaks = re.findall(r"Peak:\s+(-?\d+(?:\.\d+)?)\s+dBFS", r.stderr)
     return (float(lufs[-1]) if lufs else None, float(peaks[-1]) if peaks else None)
@@ -278,7 +286,7 @@ def measure_lufs_peak(path) -> tuple[float | None, float | None]:
 def _decode_mono(path, sr=16000) -> np.ndarray:
     r = subprocess.run(
         ["ffmpeg", "-v", "error", "-i", str(path), "-f", "f32le", "-ac", "1", "-ar", str(sr), "pipe:1"],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=180,
     )
     return np.frombuffer(r.stdout, dtype=np.float32).copy()
 

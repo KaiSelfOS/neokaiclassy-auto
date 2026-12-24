@@ -26,7 +26,10 @@ def fetch_transcript(video_id, link):
         "--sub-lang", "en", "--sub-format", "vtt",
         "-o", out_tmpl, link
     ]
-    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+    except Exception:
+        pass
     vtt_files = glob.glob(f"{out_tmpl}*.vtt")
     if not vtt_files:
         return "High-stakes survival challenge with escalating cash prizes every 60 seconds."

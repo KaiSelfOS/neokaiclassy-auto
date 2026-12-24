@@ -412,41 +412,42 @@ def title_word_fix(s: str) -> str:
 
 
 def build_next_topic(episode: dict, trends: list[dict], videos: list[dict], prev_strategy: dict) -> tuple[str, str, list[dict]]:
-    active_title = str(episode.get("title") or prev_strategy.get("next_topic") or "MrBeast Challenge").strip()
+    """Pick a fresh standalone challenge concept.
+
+    Trend rows are used ONLY as ranked inspiration signals. Raw Google Trends
+    headlines are never stitched into title templates like
+    'Survive 24 Hours In The <news headline>'. Real fresh concepts are written
+    by Gemini in scripts/fresh_topic.py; this legacy path uses only clean
+    high-performing challenge concept nouns from YouTube outliers / a curated
+    concept pool.
+    """
+    active_title = str(episode.get("title") or prev_strategy.get("next_topic") or "Challenge").strip()
     active_clean = re.sub(r"^Day\s+\d+:\s*", "", active_title, flags=re.I)
     final_prize = str(episode.get("final_prize") or "$1,000,000")
-    # Candidate trend phrases, ranked by relevance to challenge/entertainment niche.
-    trend_candidates = []
+
+    # Trend signals: only log/collect which topics scored, never put them into titles.
+    trend_signal_notes = []
     for row in trends:
-        topic = row.get("topic", "")
+        topic = str(row.get("topic") or "").strip()
         sc = score_trend_topic(topic)
         if sc >= 2.0:
-            phr = clean_phrase(topic, 5)
-            if len(phr) >= 4 and not re.search(r"\b(vs|vs\.)\b", phr, re.I):
-                trend_candidates.append((sc, phr))
-    trend_candidates.sort(key=lambda x: x[0], reverse=True)
-    trend_phrase = trend_candidates[0][1] if trend_candidates else ""
-    if trend_phrase:
-        phrase_source = "google_trends"
-    else:
-        # Trends are noisy (sports/news) — fall back to a proven YouTube outlier concept.
-        trend_phrase = pick_concept_phrase(videos, active_clean)
-        phrase_source = "youtube_outlier_concept"
+            trend_signal_notes.append({"trend_signal": topic[:80], "score": round(sc, 2)})
 
-    # Stakes ladder: keep it tempting but lightweight for a short-form-first cycle.
+    # Concept noun always comes from proven challenge concepts / outlier corpus.
+    concept_phrase = pick_concept_phrase(videos, active_clean)
+    phrase_source = "youtube_outlier_concept" if videos else "curated_concept_pool"
+    tp = title_word_fix(re.sub(r"^the\s+", "", concept_phrase.strip(), flags=re.I))
     stake = "$1,000,000"
     if final_prize in ("$500,000", "$10,000,000"):
         stake = final_prize if final_prize != "$10,000,000" else "$1,000,000"
 
-    raw_phrase = re.sub(r"^the\s+", "", trend_phrase.strip(), flags=re.I)
-    tp = title_word_fix(raw_phrase)
     ideas = [
-        f"Last To Leave The {tp} Wins {stake}",
-        f"100 People Vs The {tp} For {stake}",
-        f"Survive 24 Hours In The {tp} Win {stake}",
         f"Beat The {tp} Win {stake}",
-        f"7 Days In The {tp} — Last One Standing Wins {stake}",
+        f"Last One Standing Wins {stake}",
+        f"7 Days In The {tp} For {stake}",
         f"Escape The {tp} Win {stake}",
+        f"100 Players Vs The {tp} For {stake}",
+        f"One Rule. {stake}. No Second Chances.",
     ]
     scored = []
     for idea in ideas:
@@ -461,20 +462,19 @@ def build_next_topic(episode: dict, trends: list[dict], videos: list[dict], prev
             sc += 1.5
         if idea.lower() != active_clean.lower():
             sc += 1.0
-        # novelty vs previous next_topic
         prev_next = str(prev_strategy.get("next_topic") or "").lower()
         if prev_next and idea.lower() == prev_next:
             sc -= 4.0
-        if tp.lower() and tp.lower() in low:
-            sc += 1.0
         scored.append((sc, idea))
     scored.sort(key=lambda x: x[0], reverse=True)
     chosen = scored[0][1]
     next_title = f"Day {int(episode.get('day') or prev_strategy.get('mission_day') or 1) + 1}: {chosen}!"
     scored_out = [{"idea": i, "score": round(s, 2)} for s, i in scored[:5]]
     scored_out.append({"phrase_source": phrase_source, "phrase": tp, "selected": chosen})
+    if trend_signal_notes:
+        scored_out.append({"trend_signals_used_as_inspiration_only": True,
+                           "top_trend_signals": trend_signal_notes[:3]})
     return chosen, next_title, scored_out
-
 
 def _humanize_hook(text: str) -> str:
     """Make hooks sound like a person talking, not an ALL-CAPS thumbnail."""
