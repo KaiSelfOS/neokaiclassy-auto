@@ -36,15 +36,28 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     if: >-
-      github.event_name == 'workflow_dispatch' && (inputs.job == 'shorts' || inputs.job == 'both')
-      || github.event_name == 'schedule' && (github.event.schedule == '15 23 * * *' || github.event.schedule == '15 11 * * *')
+      (github.event_name == 'schedule' && (github.event.schedule == '15 23 * * *' || github.event.schedule == '15 11 * * *'))
+      || (github.event_name == 'workflow_dispatch' && (inputs.job == 'shorts' || inputs.job == 'both'))
     env:
+      MODE: ${{ github.event_name == 'schedule' && github.event.schedule == '0 7 * * *' && 'LONGFORM_BLOCKED' || 'SHORTS' }}
       PYTHONUNBUFFERED: "1"
       TZ: Asia/Kolkata
       DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
       PYTHONPATH: ${{ github.workspace }}/skills/mrbeast-cartoon/scripts
       LEMO_ANGLE: swiftshader
     steps:
+      - name: Print detected MODE and schedule
+        shell: bash
+        run: |
+          echo "MODE=${MODE}"
+          echo "event_name=${{ github.event_name }}"
+          echo "github.event.schedule=${{ github.event.schedule }}"
+          echo "inputs.job=${{ inputs.job }}"
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "${{ github.event.schedule }}" = "0 7 * * *" ]; then
+            echo "::error::Long-form cron 0 7 * * * must NOT run Shorts job"
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@v4
         with:
@@ -133,13 +146,13 @@ jobs:
         working-directory: skills/mrbeast-cartoon
         env:
           PYTHONPATH: ${{ github.workspace }}/skills/mrbeast-cartoon/scripts
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           set -euo pipefail
-          # Fresh cloud runner: output/ is gitignored, so bootstrap plan files when missing.
-          if [ ! -s output/strategy.json ]; then
-            echo "output/strategy.json missing — bootstrapping offline strategy..."
-            python3 scripts/trend_brain.py --offline
-          fi
+          echo "MODE=SHORTS | github.event.schedule=${{ github.event.schedule }} | dry_run=${DRY_RUN}"
+          # Real fresh research EVERY run with strict duplicate guard against
+          # committed output/*history*.json (never offline/hardcoded fallback).
+          python3 scripts/fresh_topic.py --kind shorts
           if [ ! -s output/scenes.json ]; then
             echo "output/scenes.json missing — generating fresh scene plan (script-only)..."
             python3 scripts/generate_mrbeast_mission.py --script-only
@@ -190,53 +203,44 @@ jobs:
         run: |
           python3 scripts/auto_publish_cleanup.py --dry-run --platforms youtube
 
-      - name: Commit updated Shorts story history (prevents repeats)
-        # Dry runs must never mutate the repo's story rotation or push commits.
-        if: always() && env.DRY_RUN != 'true'
+      - name: Commit updated story history (prevents repeats)
+        # Commit ONLY after a successful real upload, so fresh runners remember
+        # every video already published. Dry runs must never mutate the repo.
+        if: success() && env.DRY_RUN != 'true'
+        working-directory: skills/mrbeast-cartoon
         shell: bash
         run: |
           set -euo pipefail
           export GIT_EDITOR=true
-          HISTORY="skills/mrbeast-cartoon/output/shorts_story_history.json"
-          SAVED="${RUNNER_TEMP:-/tmp}/shorts_story_history.json"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          # Preserve this run's generated story history before syncing git state.
-          if [ -f "$HISTORY" ]; then
-            cp "$HISTORY" "$SAVED"
-          else
-            echo "No story history file found; skipping."
+          SAVED="${RUNNER_TEMP:-/tmp}/story_histories"
+          mkdir -p "$SAVED"
+          found=0
+          for f in output/*history*.json; do
+            [ -f "$f" ] || continue
+            cp "$f" "$SAVED/$(basename "$f")"
+            found=1
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "No story history files generated; skipping commit."
             exit 0
           fi
-
-          # Never rebase: merge with origin/main using -X theirs so conflicting
-          # hunks are auto-resolved instead of failing the workflow. This run's
-          # generated history is re-applied cleanly on top of the merged tree.
-          for attempt in 1 2 3; do
-            echo "Story-history sync attempt $attempt"
-            git fetch origin main
-            git checkout -- .
-            if ! git pull -X theirs --no-edit origin main; then
-              echo "::warning::Merge conflict on attempt $attempt; retrying from origin/main"
-              git merge --abort || true
-              git reset --hard origin/main
-            fi
-            git checkout -- .
-            cp "$SAVED" "$HISTORY"
-            git add "$HISTORY"
-            if ! git diff --cached --quiet; then
-              git commit -m "chore(shorts): update story history [skip ci]"
-            fi
-            if git push origin "HEAD:main"; then
-              echo "Story history pushed OK"
-              exit 0
-            fi
-            echo "::warning::Push rejected on attempt $attempt; syncing with origin/main again"
-            git reset --hard origin/main
+          # git pull --rebase requires a clean working tree for tracked files.
+          git ls-files -z 'output/*history*.json' | xargs -0 -r git checkout -- || true
+          # Rebase onto latest main; -X theirs auto-resolves concurrent history edits.
+          git pull --rebase -X theirs origin main
+          for f in "$SAVED"/*; do
+            cp "$f" "output/$(basename "$f")"
           done
-          echo "::error::Failed to push story history after 3 attempts"
-          exit 1
+          git add output/*history*.json
+          if git diff --cached --quiet; then
+            echo "No story-history changes to commit."
+            exit 0
+          fi
+          git commit -m "chore: update story history [skip ci]"
+          git push origin main
+          echo "Story history committed and pushed to origin/main"
 
       - name: Upload package manifest/log artifacts (debug)
         if: always()
@@ -256,15 +260,29 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     if: >-
-      github.event_name == 'workflow_dispatch' && (inputs.job == 'longform' || inputs.job == 'both')
-      || github.event_name == 'schedule' && github.event.schedule == '0 7 * * *'
+      (github.event_name == 'schedule' && github.event.schedule == '0 7 * * *')
+      || (github.event_name == 'workflow_dispatch' && (inputs.job == 'longform' || inputs.job == 'both'))
     env:
+      MODE: ${{ github.event_name == 'schedule' && github.event.schedule == '0 7 * * *' && 'LONGFORM' || (github.event_name == 'workflow_dispatch' && (inputs.job == 'longform' || inputs.job == 'both') && 'LONGFORM' || 'NOT_LONGFORM') }}
       PYTHONUNBUFFERED: "1"
       TZ: Asia/Kolkata
       DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
       PYTHONPATH: ${{ github.workspace }}/skills/mrbeast-cartoon/scripts
       LEMO_ANGLE: swiftshader
     steps:
+      - name: Print detected MODE and schedule
+        shell: bash
+        run: |
+          echo "MODE=${MODE}"
+          echo "event_name=${{ github.event_name }}"
+          echo "github.event.schedule=${{ github.event.schedule }}"
+          echo "inputs.job=${{ inputs.job }}"
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "${{ github.event.schedule }}" != "0 7 * * *" ]; then
+            echo "::error::Only cron '0 7 * * *' may run the Long-form job"
+            exit 1
+          fi
+          echo "Detected LONGFORM -> scripts/longform_cron.py (Shorts must not run on this schedule)"
+
       - name: Checkout
         uses: actions/checkout@v4
         with:
@@ -349,15 +367,51 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           set -euo pipefail
-          if [ ! -s output/strategy.json ]; then
-            echo "output/strategy.json missing — bootstrapping offline strategy..."
-            python3 scripts/trend_brain.py --offline
-          fi
+          echo "MODE=LONGFORM | github.event.schedule=${{ github.event.schedule }} | dry_run=${DRY_RUN}"
+          # Real fresh research EVERY run with strict duplicate guard against
+          # committed output/*history*.json (never offline/hardcoded fallback).
+          python3 scripts/fresh_topic.py --kind longform
           if [ ! -s output/scenes.json ]; then
             echo "output/scenes.json missing — generating fresh scene plan (script-only)..."
             python3 scripts/generate_mrbeast_mission.py --script-only
           fi
           python3 scripts/longform_cron.py --min-free-mb 1500
+
+      - name: Commit updated story history (prevents repeats)
+        # Commit ONLY after a successful real long-form upload.
+        if: success() && env.DRY_RUN != 'true'
+        working-directory: skills/mrbeast-cartoon
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_EDITOR=true
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          SAVED="${RUNNER_TEMP:-/tmp}/story_histories"
+          mkdir -p "$SAVED"
+          found=0
+          for f in output/*history*.json; do
+            [ -f "$f" ] || continue
+            cp "$f" "$SAVED/$(basename "$f")"
+            found=1
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "No story history files generated; skipping commit."
+            exit 0
+          fi
+          git ls-files -z 'output/*history*.json' | xargs -0 -r git checkout -- || true
+          git pull --rebase -X theirs origin main
+          for f in "$SAVED"/*; do
+            cp "$f" "output/$(basename "$f")"
+          done
+          git add output/*history*.json
+          if git diff --cached --quiet; then
+            echo "No story-history changes to commit."
+            exit 0
+          fi
+          git commit -m "chore: update story history [skip ci]"
+          git push origin main
+          echo "Story history committed and pushed to origin/main"
 
       - name: Upload longform logs/status artifacts (debug)
         if: always()
