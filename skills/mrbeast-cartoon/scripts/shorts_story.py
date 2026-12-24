@@ -17,6 +17,8 @@ import datetime as dt
 import json
 import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parents[1]
@@ -374,42 +376,74 @@ def select_fresh_story_spine(
     n = len(STORY_SPINES)
     base_idx = (day + cycle + pidx) % n
     p = Path(history_path) if history_path else STORY_HISTORY_PATH
-    hist = load_story_history(history_path)
-    spines = all_spines()
-    ids = [str(s.get("id")) for s in spines]
+    fresh_path = STORY_HISTORY_PATH.parent / "fresh_topic.json"
+
+    def _refresh_pool() -> tuple[list[dict], list[str], dict, set[str], str]:
+        hist = load_story_history(history_path)
+        spines = all_spines()
+        ids = [str(s.get("id")) for s in spines]
+        info = (hist.get("platforms") or {}).get(platform) or {}
+        recent = [str(s) for s in (info.get("recent_spines") or []) if str(s) in ids]
+        keep_recent = max(1, len(ids) - 1)
+        recent = recent[-keep_recent:]
+        # Strictly exclude EVERY spine ever used in this history (not just the last n-1)
+        # across all platforms, so a repeat can never be selected silently.
+        used_spines = set(recent)
+        for s in (info.get("recent_spines") or []):
+            used_spines.add(str(s))
+        if info.get("last_spine"):
+            used_spines.add(str(info["last_spine"]))
+        for rec in (hist.get("history") or []):
+            if isinstance(rec, dict) and rec.get("spine"):
+                used_spines.add(str(rec["spine"]))
+        # Prefer the freshly researched topic spine for this run when present.
+        prefer_id = ""
+        try:
+            prefer_id = str(json.loads(fresh_path.read_text(encoding="utf-8")).get("spine", {}).get("id") or "")
+        except Exception:
+            pass
+        return spines, ids, hist, used_spines, prefer_id
+
+    spines, ids, hist, used_spines, prefer_id = _refresh_pool()
     n = len(ids)
     base_idx = base_idx % n
-    info = (hist.get("platforms") or {}).get(platform) or {}
-    recent = [str(s) for s in (info.get("recent_spines") or []) if str(s) in ids]
+    recent = [str(s) for s in ((hist.get("platforms") or {}).get(platform) or {}).get("recent_spines") or [] if str(s) in ids]
     keep_recent = max(1, n - 1)
     recent = recent[-keep_recent:]
-    # Strictly exclude EVERY spine ever used in this history (not just the last n-1)
-    # across all platforms, so a repeat can never be selected silently.
-    used_spines = set(recent)
-    for s in (info.get("recent_spines") or []):
-        used_spines.add(str(s))
-    if info.get("last_spine"):
-        used_spines.add(str(info["last_spine"]))
-    for rec in (hist.get("history") or []):
-        if isinstance(rec, dict) and rec.get("spine"):
-            used_spines.add(str(rec["spine"]))
-    # Prefer the freshly researched topic spine for this run when present.
-    fresh_path = STORY_HISTORY_PATH.parent / "fresh_topic.json"
-    prefer_id = ""
-    try:
-        prefer_id = str(json.loads(fresh_path.read_text(encoding="utf-8")).get("spine", {}).get("id") or "")
-    except Exception:
-        pass
     order = [(base_idx + i) % n for i in range(n)]
-    if prefer_id in ids and prefer_id not in used_spines:
-        chosen_idx = ids.index(prefer_id)
-    else:
-        chosen_idx = next((i for i in order if ids[i] not in used_spines), None)
-        if chosen_idx is None:
-            raise StoryPolicyError(
-                "NO UNUSED STORY SPINE AVAILABLE — refusing to repeat a previously published story. "
-                "Run scripts/fresh_topic.py with GEMINI_API_KEY to research a unique new topic."
+    chosen_idx = ids.index(prefer_id) if prefer_id in ids and prefer_id not in used_spines else next(
+        (i for i in order if ids[i] not in used_spines), None)
+
+    # Out of unused spines while Gemini is configured? Research a brand-new
+    # unique topic/spine right now instead of failing the current package run.
+    if chosen_idx is None and (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")):
+        print(f"[shorts_story] no unused spine left; auto-researching via scripts/fresh_topic.py", flush=True)
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("fresh_topic.py")),
+                 "--kind", "shorts", "--run-id", run_id or f"auto_{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}"],
+                cwd=str(STORY_HISTORY_PATH.parent), check=False,
             )
+            ok = proc.returncode == 0
+        except Exception as exc:
+            print(f"[shorts_story] auto fresh_topic.py error: {exc}", flush=True)
+            ok = False
+        if ok:
+            spines, ids, hist, used_spines, prefer_id = _refresh_pool()
+            n = len(ids)
+            base_idx = base_idx % n
+            keep_recent = max(1, n - 1)
+            recent = [str(s) for s in ((hist.get("platforms") or {}).get(platform) or {}).get("recent_spines") or [] if str(s) in ids]
+            recent = recent[-keep_recent:]
+            order = [(base_idx + i) % n for i in range(n)]
+            chosen_idx = ids.index(prefer_id) if prefer_id in ids and prefer_id not in used_spines else next(
+                (i for i in order if ids[i] not in used_spines), None)
+
+    if chosen_idx is None:
+        raise StoryPolicyError(
+            "NO UNUSED STORY SPINE AVAILABLE — refusing to repeat a previously published story. "
+            "Run scripts/fresh_topic.py with GEMINI_API_KEY to research a unique new topic."
+        )
     spine = spines[chosen_idx]
     meta = {
         "platform": platform,

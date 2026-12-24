@@ -497,7 +497,7 @@ def render_vertical_clip(src: Path, start: float, dur: float, out_path: Path,
 def render_platform_soul_clip(source_path: Path, platform: str, out_path: Path, work_dir: Path,
                               strategy: dict, episode: dict, scenes: list[dict], style_cfg: dict,
                               crf: int = 24, min_free_mb: float = 300.0,
-                              run_id: str | None = None) -> dict:
+                              run_id: str | None = None, story: dict | None = None) -> dict:
     """Render one platform clip through the config-driven Shorts soul pipeline."""
     # ffmpeg in shorts_render.py runs with cwd=work_dir, so every path handed
     # down must be absolute (a relative --source like output/foo.mp4 would fail).
@@ -508,12 +508,16 @@ def render_platform_soul_clip(source_path: Path, platform: str, out_path: Path, 
     work_dir = Path(work_dir).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     target = float((style_cfg.get("story") or {}).get("target_duration_sec") or 35.0)
-    story = ss.generate_emotional_story(
-        strategy, episode, platform=platform, config=style_cfg,
-        target_duration=target, record_history=True, run_id=run_id,
-    )
+    reused = story is not None
+    if story is None:
+        story = ss.generate_emotional_story(
+            strategy, episode, platform=platform, config=style_cfg,
+            target_duration=target, record_history=True, run_id=run_id,
+        )
     log(f"soul clip [{platform}]: spine={story['spine']} hook=\"{story['hook']}\" "
-        f"story_history=fresh_rotation style={STYLE_CONFIG_REL} speed=1.0x")
+        f"story_source={'shared_package_story' if reused else 'fresh_rotation'} "
+        f"story_history={'reused' if reused else 'fresh_rotation'} "
+        f"style={STYLE_CONFIG_REL} speed=1.0x")
     res = sr.render_soul_short(
         source=source_path, out_path=out_path, work_dir=work_dir, cfg=style_cfg,
         strategy=strategy, episode=episode, scenes=scenes, platform=platform, story=story,
@@ -849,7 +853,24 @@ def main() -> int:
     ap.add_argument("--max-package-mb", type=float, default=150.0, help="warn if package media exceeds this")
     ap.add_argument("--legacy-clips", action="store_true",
                     help="rollback: use old fixed-window clip renderer instead of config/shorts_style.json soul pipeline")
+    ap.add_argument("--platforms", default="youtube,instagram,facebook",
+                    help="comma list of platforms to render clips for: youtube,instagram,facebook")
     args = ap.parse_args()
+
+    selected_platforms = []
+    for raw in str(args.platforms or "").split(","):
+        p = raw.strip().lower()
+        if p in ("youtube", "youtube_shorts", "yt"):
+            p = "youtube"
+        elif p in ("ig", "insta"):
+            p = "instagram"
+        elif p in ("fb",):
+            p = "facebook"
+        if p in ("youtube", "instagram", "facebook") and p not in selected_platforms:
+            selected_platforms.append(p)
+    if not selected_platforms:
+        raise SystemExit("no valid --platforms selected (use youtube,instagram,facebook)")
+    log(f"clip platforms: {','.join(selected_platforms)}")
 
     strategy = load_json(Path(args.strategy), {}) or {}
     if not strategy:
@@ -888,9 +909,13 @@ def main() -> int:
     windows = compute_windows(scenes, episode, src_dur)
 
     planned_clips = [
-        ("youtube", "youtube/clip.mp4", windows["youtube"], "YouTube Shorts"),
-        ("instagram", "instagram/reel.mp4", windows["instagram"], "Instagram Reel"),
-        ("facebook", "facebook/reel.mp4", windows["facebook"], "Facebook Reel"),
+        (p, rel, windows[p], label)
+        for p, rel, label in (
+            ("youtube", "youtube/clip.mp4", "YouTube Shorts"),
+            ("instagram", "instagram/reel.mp4", "Instagram Reel"),
+            ("facebook", "facebook/reel.mp4", "Facebook Reel"),
+        )
+        if p in selected_platforms
     ]
     est_seconds = lambda w: float(w["duration"]) if args.legacy_clips else style_target
     est_total_mb = sum(sg.estimate_short_mb(est_seconds(w), 1280, args.crf) for _, _, w, _ in planned_clips) + 4.0
@@ -927,6 +952,19 @@ def main() -> int:
     # ── Carousel slides (always generated: tiny PNGs)
     for idx, fn in enumerate([render_cover_slide, render_chapters_slide, render_twists_slide, render_cta_slide], 1):
         fn(content, run_dir / "instagram" / "carousel" / f"slide_{idx:02d}.png")
+
+    # ── One fresh story for the whole package run (shared across all platforms)
+    # Selecting a new spine per platform exhausted the strict unused-spine pool
+    # and produced StoryPolicyError on the 2nd platform. Generate once, record
+    # history once, then reuse the exact same story for every platform variant.
+    shared_story = None
+    if not args.dry_run and not args.legacy_clips and planned_clips:
+        shared_story = ss.generate_emotional_story(
+            strategy, episode, platform=selected_platforms[0], config=style_cfg,
+            target_duration=style_target, record_history=True, run_id=run_id,
+        )
+        log(f"shared package story: spine={shared_story['spine']} hook=\"{shared_story['hook']}\" "
+            f"platforms={','.join(selected_platforms)}")
 
     # ── Clips
     assets_by_platform: dict[str, list[dict]] = {"youtube": [], "instagram": [], "facebook": []}
@@ -973,7 +1011,7 @@ def main() -> int:
                     source_path=source_path, platform=platform, out_path=out_path,
                     work_dir=tmp_dir / platform, strategy=strategy, episode=episode,
                     scenes=scenes, style_cfg=style_cfg, crf=args.crf,
-                    min_free_mb=args.min_free_mb, run_id=run_id,
+                    min_free_mb=args.min_free_mb, run_id=run_id, story=shared_story,
                 )
                 anchor = float(res["scenes"][0]["source_start"])
                 actual_win = {

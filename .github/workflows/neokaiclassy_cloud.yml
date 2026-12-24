@@ -178,7 +178,7 @@ jobs:
           SRC="$(realpath "$SRC")"
           echo "Using source: $SRC"
           test -f "$SRC" || { echo "::error::Resolved source missing: $SRC"; exit 1; }
-          python3 scripts/platform_creator.py --source "$SRC" --min-free-mb 200
+          python3 scripts/platform_creator.py --source "$SRC" --min-free-mb 200 --platforms youtube
           echo "PACKAGE_DIR=$(python3 - <<'PY'
           import json
           p=json.load(open('output/packages/latest_run.json'))
