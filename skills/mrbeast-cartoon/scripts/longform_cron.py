@@ -7,7 +7,8 @@ Flow
   2. Storage Guard preflight (free-space reserve before starting the render).
   3. Verify YouTube auth from auth/youtube_token.json (refresh + channel check).
      Invalid/missing token blocks the run before any heavy upload/deletion.
-  4. Render the chunked cartoon via scripts/render_cartoon.py --workers 1 --minutes N.
+  4. Render the chunked cartoon via scripts/render_cartoon.py --workers W --minutes N
+     (W = max(1, min(os.cpu_count() or 2, 3))).
   5. Validate the rendered MP4 with ffprobe (duration, video+audio streams, size).
      Invalid output exits non-zero — no upload, no fake success.
   6. Upload output/final_episode.mp4 through the free YouTube Data API v3 using
@@ -27,9 +28,9 @@ Dry-run
 Log: output/longform_cron.log
 
 Usage
-  python3 scripts/longform_cron.py --dry-run --minutes 8
+  python3 scripts/longform_cron.py --dry-run --minutes 5
   python3 scripts/longform_cron.py --check-auth
-  python3 scripts/longform_cron.py --minutes 8 --min-free-mb 1500
+  python3 scripts/longform_cron.py --minutes 5 --min-free-mb 1500
 """
 from __future__ import annotations
 
@@ -76,10 +77,10 @@ SUMMARY_MD = OUT / "longform_summary.md"
 EXPECTED_CHANNEL_TITLE = "Neokaiclassy"
 EXPECTED_CHANNEL_ID = "UCHRvPg4DcjEkXodnk2t-4eA"
 DEFAULT_MIN_FREE_MB = 5500.0
-DEFAULT_MINUTES = 8.0
+DEFAULT_MINUTES = 5.0
 MAX_CLOUD_MINUTES = 10.0
 CLEANUP_DIR_NAMES = {"tmp_episode", "tmp_episode_smoke"}
-RENDER_TIMEOUT = int(os.environ.get("LONGFORM_RENDER_TIMEOUT_SEC", "1500"))
+RENDER_TIMEOUT = int(os.environ.get("LONGFORM_RENDER_TIMEOUT_SEC", "2100"))
 UPLOAD_TIMEOUT = int(os.environ.get("LONGFORM_UPLOAD_TIMEOUT_SEC", "1200"))
 UPLOAD_RETRIES = 3
 VERIFY_RETRIES = 5
@@ -111,6 +112,47 @@ def log(msg: str, echo: bool | None = None) -> None:
 def stage(name: str, msg: str = "") -> None:
     el = (time.time() - STAGE_START) / 60.0
     log(f"[STAGE {name} +{el:.1f}m] {msg}".rstrip())
+
+
+def render_workers() -> int:
+    """Bounded parallel canvas workers: max(1, min(cpu_count or 2, 3))."""
+    override = os.environ.get("LONGFORM_RENDER_WORKERS", "").strip()
+    if override.isdigit() and int(override) >= 1:
+        return max(1, min(3, int(override)))
+    return max(1, min(os.cpu_count() or 2, 3))
+
+
+def _tail_lines(path: Path, max_lines: int = 100, max_line_chars: int = 500) -> list[str]:
+    """Read the last max_lines from a text/log file without loading a huge log."""
+    path = Path(path)
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            block = 65536
+            pos = size
+            data = b""
+            while pos > 0 and data.count(b"\n") <= max_lines:
+                read = min(block, pos)
+                pos -= read
+                fh.seek(pos)
+                data = fh.read(read) + data
+            lines = data.decode("utf-8", errors="replace").splitlines()
+            return [line[:max_line_chars] for line in lines[-max_lines:]]
+    except Exception as e:
+        return [f"(could not read renderer log {path}: {type(e).__name__}: {e})"]
+
+
+def dump_renderer_error_tail(reason: str, log_file: Path | None = None,
+                             max_lines: int = 100) -> None:
+    """Print renderer error context directly to stdout so Actions surfaces it."""
+    path = Path(log_file or LOG_FILE)
+    print("=== RENDERER ERROR TAIL ===", flush=True)
+    if reason:
+        print(f"[renderer-error] {reason}", flush=True)
+    for line in _tail_lines(path, max_lines=max_lines):
+        print(line, flush=True)
+    print("=== END RENDERER ERROR TAIL ===", flush=True)
 
 
 def _load_json(path: Path, default=None):
@@ -826,12 +868,17 @@ def _write_status(doc: dict) -> None:
 
 
 def _render(minutes: float) -> None:
-    cmd = [sys.executable, str(RENDER_SCRIPT), "--workers", "1", "--minutes", str(minutes)]
-    stage("render", f"launching renderer: {' '.join(cmd)} (timeout={RENDER_TIMEOUT}s)")
+    workers = render_workers()
+    cmd = [sys.executable, str(RENDER_SCRIPT), "--workers", str(workers), "--minutes", str(minutes)]
+    stage("render", f"launching renderer: {' '.join(cmd)} "
+                    f"(timeout={RENDER_TIMEOUT}s, workers={workers} from cpu={os.cpu_count()})")
     try:
         run_checked(cmd, "render_cartoon.py", timeout=RENDER_TIMEOUT, cwd=str(BASE), log_file=LOG_FILE)
-    except RuntimeError as e:
-        raise RuntimeError(f"RENDER_FAILED: {e} — upload skipped, media kept") from e
+    except Exception as e:
+        msg = f"RENDER_FAILED: {e} — upload skipped, media kept"
+        dump_renderer_error_tail(str(e), LOG_FILE, max_lines=100)
+        log(msg)
+        raise RuntimeError(msg) from e
     stage("render", "render finished")
 
 
@@ -876,8 +923,8 @@ def run(args) -> int:
         return 1
     log(
         f"config: renderer=scripts/{RENDER_SCRIPT.name} dry_run={args.dry_run} minutes={minutes} "
-        f"timeout={RENDER_TIMEOUT}s channel={EXPECTED_CHANNEL_TITLE!r} ({EXPECTED_CHANNEL_ID}) "
-        f"log={LOG_FILE}"
+        f"workers={render_workers()} timeout={RENDER_TIMEOUT}s "
+        f"channel={EXPECTED_CHANNEL_TITLE!r} ({EXPECTED_CHANNEL_ID}) log={LOG_FILE}"
     )
     stage("start", f"dry_run={args.dry_run} target={minutes:.0f} min")
 

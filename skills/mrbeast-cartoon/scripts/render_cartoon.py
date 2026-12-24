@@ -12,7 +12,7 @@ Per chunk:
   2. Music Brain BGM bed (mood acts, 1.5s acrossfade, per-mood LUFS) + voice +
      SFX with FFmpeg sidechain ducking -> mix.wav
   3. Remotion cards (--concurrency=1) for this chunk's 2.0s cards
-  4. lemo-opuscar canvas film (--workers 1, ?start=&dur= query) -> 720p clip
+  4. lemo-opuscar canvas film (--workers up to 3, ?start=&dur= query) -> 720p clip
   5. FFmpeg trim/concat beats + ASS captions + loudnorm -> encoded chunk mp4
   6. delete chunk intermediates, PNG/JPG frames and temp WAVs
 After all chunks: lossless concat -> output/final_episode.mp4.
@@ -41,6 +41,7 @@ import signal
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 
 import numpy as np
@@ -101,7 +102,7 @@ FFPROBE_TIMEOUT = 90
 AUDIO_TIMEOUT = 180
 MIX_TIMEOUT = 420
 CARDS_TIMEOUT = 1200
-CANVAS_TIMEOUT = 1200
+CANVAS_TIMEOUT = int(os.environ.get("RENDER_CANVAS_TIMEOUT_SEC", "2100"))
 ENCODE_TIMEOUT = 1200
 CONCAT_TIMEOUT = 300
 TTS_TIMEOUT = 45
@@ -116,6 +117,9 @@ def stage_log(name: str, msg: str = "") -> None:
 def run_checked(cmd, label: str, timeout: float, cwd=None, env=None, stdout=None, stderr=None):
     """Run subprocess in its own process group with a hard wall-clock timeout."""
     t0 = time.time()
+    cmd_preview = " ".join(str(c) for c in cmd)
+    if len(cmd_preview) > 420:
+        cmd_preview = cmd_preview[:417] + "..."
     proc = subprocess.Popen(
         cmd, cwd=cwd, env=env, stdout=stdout, stderr=stderr, start_new_session=True,
     )
@@ -133,9 +137,11 @@ def run_checked(cmd, label: str, timeout: float, cwd=None, env=None, stdout=None
             proc.wait(timeout=15)
         except Exception:
             pass
-        raise RuntimeError(f"{label} TIMED OUT after {timeout}s (killed process group)")
+        raise RuntimeError(
+            f"{label} TIMED OUT after {timeout}s (killed process group; cmd={cmd_preview})"
+        )
     if rc != 0:
-        raise RuntimeError(f"{label} failed with code {rc}")
+        raise RuntimeError(f"{label} failed with code {rc} (cmd={cmd_preview})")
     log(f"{label} finished in {time.time() - t0:.1f}s")
     return rc
 
@@ -197,7 +203,8 @@ async def synth_jobs(jobs, tts_cache: Path, concurrency=4):
     tts_cache.mkdir(parents=True, exist_ok=True)
 
     async def one(job):
-        text, rate, path = job
+        text, rate, path = job[0], job[1], job[2]
+        label = job[3] if len(job) > 3 else f"text={text[:36]!r}"
         if path.exists() and path.stat().st_size > 2500:
             return
         async with sem:
@@ -217,17 +224,24 @@ async def synth_jobs(jobs, tts_cache: Path, concurrency=4):
                     return
                 except Exception as e:  # network hiccup -> retry
                     last = e
-                    await asyncio.sleep(1.2 * (attempt + 1))
-            raise RuntimeError(f"edge-tts failed for {text[:50]!r}: {last}")
+                    if attempt < 3:
+                        await asyncio.sleep(1.2 * (attempt + 1))
+            raise RuntimeError(f"edge-tts failed for {label}: {type(last).__name__}: {last}")
 
     await asyncio.gather(*(one(j) for j in jobs))
 
 
 def decode_audio(path: Path, sr=SR, ac=2) -> np.ndarray:
-    r = subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", str(path), "-f", "f32le", "-ac", str(ac), "-ar", str(sr), "pipe:1"],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=AUDIO_TIMEOUT,
-    )
+    try:
+        r = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", str(path), "-f", "f32le", "-ac", str(ac), "-ar", str(sr), "pipe:1"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=AUDIO_TIMEOUT,
+        )
+    except subprocess.CalledProcessError as e:
+        tail = (e.stderr or b"").decode("utf-8", errors="replace").strip()[-300:]
+        raise RuntimeError(f"ffmpeg audio decode failed for {path}: {tail}") from e
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(f"ffmpeg audio decode timed out after {AUDIO_TIMEOUT}s for {path}") from e
     return np.frombuffer(r.stdout, dtype=np.float32).reshape(-1, ac).copy()
 
 
@@ -289,17 +303,30 @@ def prepare_narration(beats, tts_cache: Path):
     for b in beats:
         tts = clean_tts_text(b["narration"])
         b["_tts"] = tts
-        jobs.append((tts, BASE_RATE, make_tts_path(tts_cache, tts, BASE_RATE)))
-    asyncio.run(synth_jobs(jobs, tts_cache))
+        jobs.append((tts, BASE_RATE, make_tts_path(tts_cache, tts, BASE_RATE), f"beat {b['id']:03d}"))
+    try:
+        asyncio.run(synth_jobs(jobs, tts_cache))
+    except Exception as e:
+        ids = ", ".join(str(b["id"]) for b in beats)
+        raise RuntimeError(f"TTS synthesis failed for chunk beats [{ids}]: {type(e).__name__}: {e}") from e
 
     clips = {}
     overflow = []
     for b in beats:
+        bid = b["id"]
         raw = make_tts_path(tts_cache, b["_tts"], BASE_RATE)
-        x, factor = fit_clip(raw, b["dur"], beat_lead(b))
-        clips[b["id"]] = (x, factor, BASE_RATE)
+        try:
+            if not raw.exists() or raw.stat().st_size <= 2500:
+                raise RuntimeError(f"missing/short TTS clip {raw}")
+            x, factor = fit_clip(raw, b["dur"], beat_lead(b))
+        except Exception as e:
+            raise RuntimeError(
+                f"beat {bid:03d} ({b.get('kind', 'canvas')}) narration fit failed "
+                f"clip={raw.name}: {type(e).__name__}: {e} | text={b['narration'][:90]!r}"
+            ) from e
+        clips[bid] = (x, factor, BASE_RATE)
         if factor > 1.40:
-            overflow.append(b["id"])
+            overflow.append(bid)
 
     if overflow:
         log(f"re-synthesising {len(overflow)} fast beats at {HIGH_RATE}")
@@ -307,12 +334,22 @@ def prepare_narration(beats, tts_cache: Path):
         by_id = {b["id"]: b for b in beats}
         for bid in overflow:
             b = by_id[bid]
-            hijobs.append((b["_tts"], HIGH_RATE, make_tts_path(tts_cache, b["_tts"], HIGH_RATE)))
-        asyncio.run(synth_jobs(hijobs, tts_cache))
+            hijobs.append((b["_tts"], HIGH_RATE, make_tts_path(tts_cache, b["_tts"], HIGH_RATE),
+                           f"beat {bid:03d} (high-rate retry)"))
+        try:
+            asyncio.run(synth_jobs(hijobs, tts_cache))
+        except Exception as e:
+            raise RuntimeError(f"high-rate TTS synthesis failed for beats {overflow}: {e}") from e
         for bid in overflow:
             b = by_id[bid]
             hi_raw = make_tts_path(tts_cache, b["_tts"], HIGH_RATE)
-            xh, fh = fit_clip(hi_raw, b["dur"], beat_lead(b))
+            try:
+                xh, fh = fit_clip(hi_raw, b["dur"], beat_lead(b))
+            except Exception as e:
+                raise RuntimeError(
+                    f"beat {bid:03d} high-rate narration fit failed clip={hi_raw.name}: "
+                    f"{type(e).__name__}: {e}"
+                ) from e
             if fh < clips[bid][1] - 0.05:
                 clips[bid] = (xh, fh, HIGH_RATE)
 
@@ -340,7 +377,10 @@ SFX_CAPS = {
 
 def load_sfx(name: str) -> np.ndarray:
     path = SFX_DIR / f"{name}.mp3"
-    x = decode_audio(path)
+    try:
+        x = decode_audio(path)
+    except Exception as e:
+        raise RuntimeError(f"SFX load failed for '{name}' at {path}: {type(e).__name__}: {e}") from e
     x = trim_silence(x, threshold=0.003, pad_head=0.004, pad_tail=0.02)
     cap = int(SFX_CAPS.get(name, 1.0) * SR)
     if len(x) > cap:
@@ -372,11 +412,16 @@ def build_mix(beats, clips, total_dur, work_dir: Path, calm: bool = False,
     N = int(round(total_dur * SR))
     voice = np.zeros((N, 2), dtype=np.float32)
     for b in beats:
-        x, _, _ = clips[b["id"]]
-        i0 = int(round((b["start"] + beat_lead(b)) * SR))
-        i1 = min(N, i0 + len(x))
-        if i1 > i0:
-            voice[i0:i1] += x[: i1 - i0]
+        bid = b.get("id", "?")
+        try:
+            x, _, _ = clips[bid]
+            i0 = int(round((b["start"] + beat_lead(b)) * SR))
+            i1 = min(N, i0 + len(x))
+            if i1 > i0:
+                voice[i0:i1] += x[: i1 - i0]
+        except Exception as e:
+            raise RuntimeError(f"audio mix beat {bid} ({b.get('kind', 'canvas')}) voice placement failed: "
+                               f"{type(e).__name__}: {e}") from e
 
     # ── subtle SFX layer (written separately; mixed after sidechain ducking)
     sfx_buf = np.zeros((N, 2), dtype=np.float32)
@@ -409,38 +454,43 @@ def build_mix(beats, clips, total_dur, work_dir: Path, calm: bool = False,
         "cash-counter": [("transition-snap", 0.0, 0.26), ("sparkle", 0.05, 0.22), ("click-camera", 0.20, 0.14), ("impact-cine", 0.82, 0.36)],
     }
     for b in beats:
-        s = b["start"]
-        if b["kind"] == "card":
-            ctype = (b.get("card") or {}).get("type", "cash-slam")
-            for nm, off, g in card_map.get(ctype, card_map["cash-slam"]):
-                add(nm, s + off, g)
-        else:
-            vis = b.get("visual", "miniature")
-            if calm:
-                # gentle, non-jarring accent only
-                add("sparkle" if re.search(r"\$|CASH|MONEY|PRIZE", f"{b.get('callout', '')} {b['narration']}".upper()) else "swoosh-quick", s + 0.02, 0.10)
-                continue
-            if vis == "miniature":
-                add("swoosh-quick", s, 0.20)
-            elif vis == "neon":
-                add("whoosh-fast", s, 0.16)
+        bid = b.get("id", "?")
+        try:
+            s = b["start"]
+            if b["kind"] == "card":
+                ctype = (b.get("card") or {}).get("type", "cash-slam")
+                for nm, off, g in card_map.get(ctype, card_map["cash-slam"]):
+                    add(nm, s + off, g)
             else:
-                add("transition-snap", s, 0.18)
-            if vis == "comic":
-                add("transition-snap", s + 1.5, 0.16)
-            elif vis == "neon":
-                add("pop", s + 1.5, 0.14)
-            else:
-                add("swoosh-quick", s + 1.5, 0.14)
-            txt = f"{b.get('callout', '')} {b['narration']}".upper()
-            if re.search(r"WARNING|FAKE|GOTCHA|PLOT TWIST|TRAP|HAYWIRE", txt):
-                add("riser-cine", s + 0.02, 0.17)
-            if re.search(r"\$|CASH|MONEY|PRIZE|GOLDEN", txt):
-                add("sparkle", s + 0.04, 0.15)
-            if re.search(r"ROBOT|BEEP|OVERLOAD|TIMER|BUZZER", txt):
-                add("click-camera", s + 0.06, 0.15)
-        if (b.get("sfx") or "") == "sparkle":
-            add("sparkle", s + 0.03 if b["kind"] == "canvas" else s + 0.2, 0.18 if b["kind"] == "card" else 0.14)
+                vis = b.get("visual", "miniature")
+                if calm:
+                    # gentle, non-jarring accent only
+                    add("sparkle" if re.search(r"\$|CASH|MONEY|PRIZE", f"{b.get('callout', '')} {b['narration']}".upper()) else "swoosh-quick", s + 0.02, 0.10)
+                    continue
+                if vis == "miniature":
+                    add("swoosh-quick", s, 0.20)
+                elif vis == "neon":
+                    add("whoosh-fast", s, 0.16)
+                else:
+                    add("transition-snap", s, 0.18)
+                if vis == "comic":
+                    add("transition-snap", s + 1.5, 0.16)
+                elif vis == "neon":
+                    add("pop", s + 1.5, 0.14)
+                else:
+                    add("swoosh-quick", s + 1.5, 0.14)
+                txt = f"{b.get('callout', '')} {b['narration']}".upper()
+                if re.search(r"WARNING|FAKE|GOTCHA|PLOT TWIST|TRAP|HAYWIRE", txt):
+                    add("riser-cine", s + 0.02, 0.17)
+                if re.search(r"\$|CASH|MONEY|PRIZE|GOLDEN", txt):
+                    add("sparkle", s + 0.04, 0.15)
+                if re.search(r"ROBOT|BEEP|OVERLOAD|TIMER|BUZZER", txt):
+                    add("click-camera", s + 0.06, 0.15)
+            if (b.get("sfx") or "") == "sparkle":
+                add("sparkle", s + 0.03 if b["kind"] == "canvas" else s + 0.2, 0.18 if b["kind"] == "card" else 0.14)
+        except Exception as e:
+            raise RuntimeError(f"audio mix beat {bid} ({b.get('kind', 'canvas')}) SFX failed: "
+                               f"{type(e).__name__}: {e}") from e
 
     voice_wav = work_dir / "voice.wav"
     sfx_wav = work_dir / "sfx.wav"
@@ -585,7 +635,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     base_cyan = "#00F0FF"
     base_red = "#FF2B2B"
     for b in beats:
-        words = caption_words(b["narration"])
+        bid = b.get("id", "?")
+        try:
+            words = caption_words(b["narration"])
+        except Exception as e:
+            raise RuntimeError(f"captions failed at beat {bid}: {type(e).__name__}: {e}") from e
         if not words:
             continue
         chunks = chunk_words(words)
@@ -651,15 +705,24 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 def render_cards(card_beats, work_dir, cards_out):
     if not card_beats:
         return None
+    card_ids = [b.get("id") for b in card_beats]
     write_cards_ts(card_beats)
     remotion_bin = REMOTION / "node_modules" / ".bin" / "remotion"
     cmd = [str(remotion_bin), "render", "src/index.ts", "MrBeastCards", str(cards_out),
            "--codec=h264", "--crf=18", "--log=error", "--concurrency=1"]
-    log(f"rendering {len(card_beats)} Remotion cards ({len(card_beats)*CARD_FRAMES} frames) …")
+    log(f"rendering {len(card_beats)} Remotion cards ({len(card_beats)*CARD_FRAMES} frames) "
+        f"for beats {card_ids} …")
     env = dict(os.environ)
     env.setdefault("REMOTION_DISABLE_TELEMETRY", "1")
     t0 = time.time()
-    run_checked(cmd, "Remotion cards render", CARDS_TIMEOUT, cwd=str(REMOTION), env=env)
+    try:
+        run_checked(cmd, f"Remotion cards render beats={card_ids}", CARDS_TIMEOUT, cwd=str(REMOTION), env=env)
+    except Exception as e:
+        raise RuntimeError(f"cards render failed for beats {card_ids}: {e}") from e
+    if not Path(cards_out).exists() or Path(cards_out).stat().st_size < 10_000:
+        raise RuntimeError(
+            f"Remotion cards render produced missing/empty output for beats {card_ids}: {cards_out}"
+        )
     log(f"cards rendered in {time.time()-t0:.1f}s -> {cards_out.name}")
     return cards_out
 
@@ -667,6 +730,8 @@ def render_cards(card_beats, work_dir, cards_out):
 def render_canvas(canvas_count, canvas_out, workers, canvas_start, canvas_dur):
     if canvas_count <= 0:
         return None
+    # Keep memory bounded: max 3 parallel Chromium/ffmpeg workers.
+    workers = max(1, min(3, int(workers)))
     q = f"start={canvas_start:.4f}&dur={canvas_dur:.4f}"
     cmd = ["node", "core/render/video.mjs", str(FILM), "--fps", str(FPS), "--workers", str(workers),
            "--size", "1280x720", "--out", str(canvas_out), "--q", q]
@@ -674,7 +739,13 @@ def render_canvas(canvas_count, canvas_out, workers, canvas_start, canvas_dur):
         f"start={canvas_start:.2f}s dur={canvas_dur:.2f}s workers={workers}")
     t0 = time.time()
     timeout = max(300, min(CANVAS_TIMEOUT, int(120 + canvas_dur * 6)))
-    run_checked(cmd, f"lemo canvas render ({canvas_dur:.0f}s)", timeout, cwd=str(LEMO))
+    try:
+        run_checked(cmd, f"lemo canvas render ({canvas_dur:.0f}s, workers={workers})", timeout, cwd=str(LEMO))
+    except Exception as e:
+        raise RuntimeError(
+            f"canvas render failed for {canvas_count} beats "
+            f"({canvas_start:.2f}s..{canvas_start + canvas_dur:.2f}s, workers={workers}): {e}"
+        ) from e
     if not Path(canvas_out).exists() or Path(canvas_out).stat().st_size < 10_000:
         raise RuntimeError(f"lemo canvas render produced missing/empty output: {canvas_out}")
     log(f"canvas chunk rendered in {time.time()-t0:.1f}s -> {canvas_out.name}")
@@ -765,25 +836,31 @@ def encode_chunk(beats, canvas_mp4, cards_mp4, ass_path: Path, mix_wav: Path,
     lines = []
     concat_labels = []
     for i, b in enumerate(beats):
-        if b["kind"] == "canvas":
-            src, label = cidx, b["canvas_frame"]
-        else:
-            src, label = kidx, b["card_frame"]
-        if src is None:
-            raise RuntimeError(f"missing render for {b['kind']} beat {b['id']}")
-        fe = label + b["frames"]
-        pix, rng = src_ranges[b["kind"]]
-        is_full = str(pix).startswith("yuvj") or str(rng).lower() in ("pc", "full", "jpeg")
-        if is_full:
-            norm = ("scale=1920:1080:flags=lanczos:in_range=full:out_range=tv:"
-                    "in_color_matrix=bt601:out_color_matrix=bt709,format=yuv420p")
-        else:
-            norm = ("scale=1920:1080:flags=lanczos:in_range=tv:out_range=tv:"
-                    "in_color_matrix=bt709:out_color_matrix=bt709,format=yuv420p")
-        lines.append(
-            f"[{src}:v]trim=start_frame={label}:end_frame={fe},setpts=PTS-STARTPTS,"
-            f"{norm},setsar=1[v{i}]"
-        )
+        bid = b.get("id", f"idx{i}")
+        try:
+            if b["kind"] == "canvas":
+                src, label = cidx, b["canvas_frame"]
+            else:
+                src, label = kidx, b["card_frame"]
+            if src is None:
+                raise RuntimeError(f"missing render for {b['kind']} beat {bid}")
+            fe = label + b["frames"]
+            pix, rng = src_ranges[b["kind"]]
+            is_full = str(pix).startswith("yuvj") or str(rng).lower() in ("pc", "full", "jpeg")
+            if is_full:
+                norm = ("scale=1920:1080:flags=lanczos:in_range=full:out_range=tv:"
+                        "in_color_matrix=bt601:out_color_matrix=bt709,format=yuv420p")
+            else:
+                norm = ("scale=1920:1080:flags=lanczos:in_range=tv:out_range=tv:"
+                        "in_color_matrix=bt709:out_color_matrix=bt709,format=yuv420p")
+            lines.append(
+                f"[{src}:v]trim=start_frame={label}:end_frame={fe},setpts=PTS-STARTPTS,"
+                f"{norm},setsar=1[v{i}]"
+            )
+        except Exception as e:
+            raise RuntimeError(
+                f"encode filter build failed at beat {bid} ({b.get('kind')}): {type(e).__name__}: {e}"
+            ) from e
         concat_labels.append(f"[v{i}]")
     lines.append("".join(concat_labels) + f"concat=n={len(beats)}:v=1:a=0[cat]")
     fonts_rel = os.path.relpath(FONT_DIR, work_dir)
@@ -811,7 +888,8 @@ def encode_chunk(beats, canvas_mp4, cards_mp4, ass_path: Path, mix_wav: Path,
     log(f"encoding chunk -> {chunk_out.name} ({total_dur:.1f}s, {expected_frames} frames) …")
     t0 = time.time()
     enc_timeout = max(300, min(ENCODE_TIMEOUT, int(180 + total_dur * 5)))
-    run_checked(cmd, f"ffmpeg chunk encode ({total_dur:.0f}s)", enc_timeout, cwd=str(work_dir))
+    run_checked(cmd, f"ffmpeg chunk encode ({total_dur:.0f}s, preset={CHUNK_PRESET})",
+                enc_timeout, cwd=str(work_dir))
     frames = probe_frames(chunk_out)
     dur = probe_duration(chunk_out)
     sinfo = probe_streams(chunk_out)
@@ -1117,7 +1195,8 @@ def run_quality_test(workers: int = 1, seconds: float = 20.0):
 def main():
     ap = argparse.ArgumentParser(description="MrBeast cartoon full-episode chunked pipeline")
     ap.add_argument("--limit", type=int, default=0, help="use first N beats (smoke mode, non-destructive outputs)")
-    ap.add_argument("--workers", type=int, default=1, help="canvas render browser workers (default 1, low RAM)")
+    ap.add_argument("--workers", type=int, default=1,
+                    help="canvas render browser workers (default 1; max 3 for memory safety)")
     ap.add_argument("--remotion-concurrency", type=int, default=1, help="(reserved; Remotion always runs --concurrency=1)")
     ap.add_argument("--max-chunk-beats", type=int, default=0,
                     help="split chunks by beat count instead of episode chapters (use for smoke tests)")
@@ -1179,7 +1258,8 @@ def main():
         f"{' / max-chunk-beats=' + str(args.max_chunk_beats) if args.max_chunk_beats > 0 else ''} "
         f"beats={len(selected)} chunks={len(chunks)} dur={expected_total_dur:.1f}s "
         f"canvas={sum(1 for b in selected if b.get('kind') != 'card')} "
-        f"cards={sum(1 for b in selected if b.get('kind') == 'card')}")
+        f"cards={sum(1 for b in selected if b.get('kind') == 'card')} "
+        f"workers={max(1, min(3, args.workers))}")
 
     chunk_paths = []
     t_start = time.time()
@@ -1209,61 +1289,81 @@ def main():
 
         log(f"── chunk {ci}/{len(chunks)}: '{ch['title']}' beats {a}..{b-1} "
             f"({len(local_beats)} beats, {ch_dur:.1f}s, canvas={canvas_dur:.1f}s cards={cards_dur:.1f}s) ──")
-        chunk_dir = work_tmp / f"chunk_{ci:02d}"
-        if chunk_dir.exists():
-            shutil.rmtree(chunk_dir, ignore_errors=True)
-        chunk_dir.mkdir(parents=True, exist_ok=True)
+        chunk_label = f"chunk {ci}/{len(chunks)} '{ch['title']}' beats {a}..{b-1}"
+        stage_name = "setup"
+        try:
+            stage_name = "setup"
+            chunk_dir = work_tmp / f"chunk_{ci:02d}"
+            if chunk_dir.exists():
+                shutil.rmtree(chunk_dir, ignore_errors=True)
+            chunk_dir.mkdir(parents=True, exist_ok=True)
 
-        local_canvas = [z for z in local_beats if z["kind"] == "canvas"]
-        local_cards = [z for z in local_beats if z["kind"] == "card"]
-        canvas_before = sum(1 for z in selected[:a] if z.get("kind") != "card")
-        canvas_start = canvas_before * CANVAS_DUR
+            local_canvas = [z for z in local_beats if z["kind"] == "canvas"]
+            local_cards = [z for z in local_beats if z["kind"] == "card"]
+            canvas_before = sum(1 for z in selected[:a] if z.get("kind") != "card")
+            canvas_start = canvas_before * CANVAS_DUR
 
-        stage_log(f"chunk{ci}/tts", f"TTS narration for {len(local_beats)} beats")
-        # 1+2. narration + Music Brain mood BGM + audio mix for this chunk only
-        clips = prepare_narration(local_beats, tts_cache)
-        brain_dir = chunk_dir / "bgm_brain"
-        playlist = mb.build_playlist(
-            local_beats, total_dur=ch_dur, auto_source=True, ensure_all=False,
-            chapters=[{"start": 0.0, "end": ch_dur, "title": ch.get("title") or f"chunk_{ci:02d}"}],
-            log_fn=log,
-        )
-        bgm_bed = mb.build_bgm_bed(playlist, ch_dur, brain_dir, log_fn=log)
-        log("Music Brain selected: " + " | ".join(
-            f"{p['start']:.1f}-{p['end']:.1f}s {p['mood']} -> {Path(p['track_path']).name}"
-            for p in playlist))
-        stage_log(f"chunk{ci}/mix", "building sidechain audio mix")
-        mix_wav = build_mix(local_beats, clips, ch_dur, chunk_dir,
-                            bgm_bed=bgm_bed, bgm_gain=1.0)
-        del clips
+            stage_name = "tts+bgm"
+            stage_log(f"chunk{ci}/tts", f"TTS narration for {len(local_beats)} beats")
+            # 1+2. narration + Music Brain mood BGM + audio mix for this chunk only
+            clips = prepare_narration(local_beats, tts_cache)
+            brain_dir = chunk_dir / "bgm_brain"
+            playlist = mb.build_playlist(
+                local_beats, total_dur=ch_dur, auto_source=True, ensure_all=False,
+                chapters=[{"start": 0.0, "end": ch_dur, "title": ch.get("title") or f"chunk_{ci:02d}"}],
+                log_fn=log,
+            )
+            bgm_bed = mb.build_bgm_bed(playlist, ch_dur, brain_dir, log_fn=log)
+            log("Music Brain selected: " + " | ".join(
+                f"{p['start']:.1f}-{p['end']:.1f}s {p['mood']} -> {Path(p['track_path']).name}"
+                for p in playlist))
+            stage_name = "mix"
+            stage_log(f"chunk{ci}/mix", "building sidechain audio mix")
+            mix_wav = build_mix(local_beats, clips, ch_dur, chunk_dir,
+                                bgm_bed=bgm_bed, bgm_gain=1.0)
+            del clips
 
-        # 3. captions (local timestamps)
-        ass_path = chunk_dir / "captions.ass"
-        build_ass(local_beats, ass_path)
+            # 3. captions (local timestamps)
+            stage_name = "captions"
+            ass_path = chunk_dir / "captions.ass"
+            build_ass(local_beats, ass_path)
 
-        # 4. render canvas + cards for this chunk
-        stage_log(f"chunk{ci}/visuals", f"canvas={len(local_canvas)} cards={len(local_cards)}")
-        canvas_out = chunk_dir / "canvas_chunk.mp4" if local_canvas else None
-        cards_out = chunk_dir / "cards_chunk.mp4" if local_cards else None
-        if canvas_out is not None:
-            render_canvas(len(local_canvas), canvas_out, max(1, min(2, args.workers)), canvas_start, canvas_dur)
-        if cards_out is not None:
-            render_cards(local_cards, chunk_dir, cards_out)
-        if args.remotion_concurrency != 1:
-            log("note: Remotion concurrency is fixed at 1 for low-RAM safety")
+            # 4. render canvas + cards for this chunk
+            stage_name = "visuals"
+            stage_log(f"chunk{ci}/visuals", f"canvas={len(local_canvas)} cards={len(local_cards)}")
+            canvas_out = chunk_dir / "canvas_chunk.mp4" if local_canvas else None
+            cards_out = chunk_dir / "cards_chunk.mp4" if local_cards else None
+            if canvas_out is not None:
+                render_canvas(len(local_canvas), canvas_out, max(1, min(3, args.workers)),
+                              canvas_start, canvas_dur)
+            if cards_out is not None:
+                render_cards(local_cards, chunk_dir, cards_out)
+            if args.remotion_concurrency != 1:
+                log("note: Remotion concurrency is fixed at 1 for low-RAM safety")
 
-        # 5. encode chunk (captions baked + loudnorm audio)
-        stage_log(f"chunk{ci}/encode", f"muxing {ch_frames} frames ({ch_dur:.1f}s)")
-        tmp_out = chunk_dir / "chunk_encoded.mp4"
-        encode_chunk(local_beats, canvas_out, cards_out, ass_path, mix_wav,
-                     chunk_dir, tmp_out, ch_dur, ch_frames)
-        # move finished chunk into chunks dir only after validation
-        if chunk_out.exists():
-            chunk_out.unlink()
-        shutil.move(str(tmp_out), str(chunk_out))
+            # 5. encode chunk (captions baked + loudnorm audio)
+            stage_name = "encode"
+            stage_log(f"chunk{ci}/encode", f"muxing {ch_frames} frames ({ch_dur:.1f}s)")
+            tmp_out = chunk_dir / "chunk_encoded.mp4"
+            encode_chunk(local_beats, canvas_out, cards_out, ass_path, mix_wav,
+                         chunk_dir, tmp_out, ch_dur, ch_frames)
+            # move finished chunk into chunks dir only after validation
+            if chunk_out.exists():
+                chunk_out.unlink()
+            shutil.move(str(tmp_out), str(chunk_out))
 
-        # 6. cleanup intermediates + PNG/JPG frames before next chunk
-        cleanup_after_chunk(work_root, chunk_dir)
+            # 6. cleanup intermediates + PNG/JPG frames before next chunk
+            stage_name = "cleanup"
+            cleanup_after_chunk(work_root, chunk_dir)
+        except SystemExit:
+            raise
+        except Exception as e:
+            log(f"[CHUNK_ERROR] {chunk_label} failed during {stage_name}: "
+                f"{type(e).__name__}: {e}")
+            log(traceback.format_exc())
+            raise RuntimeError(
+                f"[CHUNK_ERROR] {chunk_label} failed during {stage_name}: {type(e).__name__}: {e}"
+            ) from e
 
     # restore full episode cards.ts for the repo after chunk renders
     write_cards_ts(all_card_beats)

@@ -65,9 +65,10 @@ def _clean_text(value: str, limit: int = 100) -> str:
 
 
 def derive_hook_words(hook_text: str, title: str = "") -> str:
-    """Return a punchy 2-3 word uppercase hook for the thumbnail."""
+    """Return a punchy 2-4 word uppercase hook for the thumbnail."""
     raw = _clean_text(hook_text or title, 120)
-    words = re.findall(r"\$?[A-Za-z0-9][A-Za-z0-9$'’\-]*", raw)
+    # Keep money tokens like $100,000 as one word.
+    words = re.findall(r"\$?\d[\d,.]*[KMB]?|[A-Za-z][A-Za-z0-9$'’\-]*", raw)
     # If the explicit hook is already a short 2-3 word phrase, keep it as-is.
     if 2 <= len(words) <= 3 and len(raw) <= 28:
         return " ".join(w.upper() for w in words)
@@ -83,7 +84,7 @@ def derive_hook_words(hook_text: str, title: str = "") -> str:
             score += 2
         if low in ("wins", "win", "last", "quit", "locked", "trapped", "escape", "survive", "insane", "twist"):
             score += 3
-        scored.append((score, -idx, re.sub(r"[^A-Za-z0-9$]", "", w).upper()))
+        scored.append((score, -idx, re.sub(r"[^A-Za-z0-9$,]", "", w).upper()))
     scored.sort(reverse=True)
     picked: list[tuple[int, str]] = []
     for _score, neg_idx, word in scored:
@@ -224,18 +225,37 @@ def extract_dramatic_frame(video_path: Path, out_png: Path) -> bool:
     return False
 
 
+def _badge_text(title: str, hook_text: str) -> str:
+    """Pick a punchy bright-red badge label (money hook if present, else NEW!)."""
+    m = re.search(r"\$\s?\d[\d,.]*\s?[KMB]?", f"{hook_text} {title}", flags=re.I)
+    if m:
+        raw = re.sub(r"\s+", "", m.group(0)).upper()
+        # Compact $100,000 -> $100K for a chunky readable corner badge.
+        m2 = re.fullmatch(r"\$(\d{1,3}),(\d{3})(?:[.,]\d+)?", raw)
+        if m2:
+            return f"${m2.group(1)}K"
+        return raw[:10]
+    return "NEW!"
+
+
 def _punch_background(img):
     from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
     img = _normalize_image(img)
-    img = ImageEnhance.Color(img).enhance(1.18)
-    img = ImageEnhance.Contrast(img).enhance(1.12)
-    # dark gradient on left/bottom for bold text readability
+    # Crisp, punchy MP4 frame: boosted saturation, contrast, brightness + sharpness.
+    img = ImageEnhance.Color(img).enhance(1.36)
+    img = ImageEnhance.Contrast(img).enhance(1.24)
+    img = ImageEnhance.Brightness(img).enhance(1.04)
+    img = ImageEnhance.Sharpness(img).enhance(1.35)
+    # dark gradient on left + bottom for bold yellow/red text readability
     overlay = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
     od = ImageDraw.Draw(overlay)
     for x in range(0, WIDTH, 8):
-        alpha = int(190 * max(0.0, 1.0 - x / (WIDTH * 0.72)))
-        od.rectangle([x, 0, x + 8, HEIGHT], fill=(4, 8, 22, alpha))
-    overlay = overlay.filter(ImageFilter.GaussianBlur(2))
+        alpha = int(210 * max(0.0, 1.0 - x / (WIDTH * 0.68)))
+        od.rectangle([x, 0, x + 8, HEIGHT], fill=(4, 6, 20, alpha))
+    for y in range(HEIGHT - 190, HEIGHT, 8):
+        alpha = int(190 * ((y - (HEIGHT - 190)) / 190.0))
+        od.rectangle([0, y, WIDTH, y + 8], fill=(2, 4, 12, alpha))
+    overlay = overlay.filter(ImageFilter.GaussianBlur(3))
     return Image.alpha_composite(img.convert("RGBA"), overlay)
 
 
@@ -262,22 +282,22 @@ def _draw_fancy_text(canvas, text: str, center: tuple[int, int], size: int, fill
     from PIL import ImageDraw
     d = ImageDraw.Draw(canvas)
     font = _font(size, bold=True)
-    # shrink to fit 84% width
-    max_w = int(WIDTH * 0.84)
-    while size > 48:
-        bbox = d.textbbox((0, 0), text, font=font, stroke_width=8)
+    # shrink to fit 72% width so the arrow/badge stay clear
+    max_w = int(WIDTH * 0.72)
+    while size > 46:
+        bbox = d.textbbox((0, 0), text, font=font, stroke_width=20)
         if bbox[2] - bbox[0] <= max_w:
             break
         size -= 8
         font = _font(size, bold=True)
     x, y = center
-    # outer black outline -> red outline -> yellow/red fill
-    d.text((x + 10, y + 12), text, font=font, fill=(0, 0, 0, 230), anchor="mm",
-           stroke_width=22, stroke_fill=(0, 0, 0, 255))
+    # hard comic shadow -> thick black outline -> bright yellow/red fill
+    d.text((x + 12, y + 14), text, font=font, fill=(0, 0, 0, 240), anchor="mm",
+           stroke_width=24, stroke_fill=(0, 0, 0, 245))
     d.text((x, y), text, font=font, fill=fill, anchor="mm",
-           stroke_width=16, stroke_fill=(255, 35, 35, 255))
+           stroke_width=20, stroke_fill=(0, 0, 0, 255))
     d.text((x, y), text, font=font, fill=fill, anchor="mm",
-           stroke_width=8, stroke_fill=(20, 10, 6, 255))
+           stroke_width=6, stroke_fill=fill)
     return size
 
 
@@ -312,7 +332,9 @@ def build_backup_thumbnail(title: str, hook_text: str, out_path: Path,
 
     hook_words = derive_hook_words(hook_text or title, title)
     parts = hook_words.split()
-    if len(parts) == 3:
+    if len(parts) >= 4:
+        line1, line2 = " ".join(parts[:2]), " ".join(parts[2:4])
+    elif len(parts) == 3:
         line1 = " ".join(parts[:2])
         line2 = parts[2]
     elif len(parts) == 2:
@@ -320,33 +342,50 @@ def build_backup_thumbnail(title: str, hook_text: str, out_path: Path,
     else:
         line1, line2 = parts[0] if parts else "WATCH", "THIS"
 
-    # big two-line hook, left/center area
-    _draw_fancy_text(canvas, line1, (WIDTH // 2 - 130, 250), 150, (255, 225, 0, 255))
-    _draw_fancy_text(canvas, line2, (WIDTH // 2 - 130, 420), 170, (255, 245, 235, 255))
+    # big two-line comic hook: yellow + red fills with thick black outlines
+    _draw_fancy_text(canvas, line1, (WIDTH // 2 - 125, 245), 152, (255, 232, 0, 255))
+    _draw_fancy_text(canvas, line2, (WIDTH // 2 - 125, 420), 178, (255, 58, 42, 255))
 
-    # red badge "NEW!" top-left
-    d = ImageDraw.Draw(canvas)
-    d.rounded_rectangle([54, 48, 292, 150], radius=26, fill=(225, 24, 28, 245),
-                        outline=(255, 235, 0, 255), width=8)
-    d.text((173, 98), "NEW!", font=_font(60, bold=True), fill=(255, 245, 220, 255), anchor="mm",
-           stroke_width=4, stroke_fill=(20, 10, 8, 255))
+    # bright red corner badge with yellow border (rotated slightly for comic energy)
+    from PIL import Image as _PILImage
+    badge_txt = _badge_text(title, hook_text)
+    badge_layer = _PILImage.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    bd = ImageDraw.Draw(badge_layer)
+    bfont = _font(58, bold=True)
+    bb = bd.textbbox((0, 0), badge_txt, font=bfont, stroke_width=5)
+    tw, th = bb[2] - bb[0], bb[3] - bb[1]
+    bx, by = 46, 42
+    px, py = 26, 16
+    rect = [bx, by, bx + tw + px * 2, by + th + py * 2 + 10]
+    bd.rounded_rectangle([rect[0] + 7, rect[1] + 9, rect[2] + 7, rect[3] + 9],
+                         radius=26, fill=(0, 0, 0, 175))
+    bd.rounded_rectangle(rect, radius=26, fill=(232, 22, 28, 250),
+                         outline=(255, 232, 0, 255), width=8)
+    bd.text((bx + px + tw / 2, by + py + th / 2 + 3), badge_txt, font=bfont,
+            fill=(255, 248, 225, 255), anchor="mm", stroke_width=5,
+            stroke_fill=(20, 8, 6, 255))
+    badge_layer = badge_layer.rotate(-4, resample=_PILImage.BICUBIC,
+                                     center=((rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2))
+    canvas = Image.alpha_composite(canvas, badge_layer)
 
-    # red arrow pointing from right toward the hook text
+    # bright red comic arrow with yellow edge pointing at the hook
     arrow_layer = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
     ad = ImageDraw.Draw(arrow_layer)
-    pts = [(1010, 560), (700, 480), (700, 440), (560, 520), (700, 600), (700, 560), (1010, 640)]
-    ad.polygon(pts, fill=(235, 28, 32, 245), outline=(20, 10, 8, 255))
-    ad.line(pts + [pts[0]], fill=(255, 235, 0, 255), width=8, joint="curve")
+    pts = [(1185, 585), (845, 500), (845, 455), (705, 545), (845, 635), (845, 590), (1185, 675)]
+    ad.polygon([(x + 9, y + 11) for x, y in pts], fill=(0, 0, 0, 170))
+    ad.polygon(pts, fill=(242, 26, 32, 255))
+    ad.line(pts + [pts[0]], fill=(0, 0, 0, 255), width=17, joint="curve")
+    ad.line(pts + [pts[0]], fill=(255, 232, 0, 255), width=8, joint="curve")
     arrow_layer = arrow_layer.filter(ImageFilter.GaussianBlur(0.4))
     canvas = Image.alpha_composite(canvas, arrow_layer)
 
     # subtle bottom strip with cleaned title
-    strip = Image.new("RGBA", (WIDTH, 74), (4, 8, 20, 205))
+    strip = Image.new("RGBA", (WIDTH, 74), (4, 8, 20, 215))
     canvas.alpha_composite(strip, (0, HEIGHT - 74))
     d = ImageDraw.Draw(canvas)
     title_line = _clean_text(title, 78) or "Neokaiclassy Challenge"
     d.text((40, HEIGHT - 37), title_line, font=_font(34, bold=True),
-           fill=(255, 255, 255, 240), anchor="lm", stroke_width=3, stroke_fill=(0, 0, 0, 255))
+           fill=(255, 255, 255, 245), anchor="lm", stroke_width=4, stroke_fill=(0, 0, 0, 255))
 
     saved = save_strict_thumbnail(canvas.convert("RGB"), Path(out_path))
     meta = {"source": "backup", "model": None, "frame_from_video": bool(used_frame),
@@ -405,9 +444,18 @@ def generate_thumbnail(title: str, hook_text: str, out_path: Path = DEFAULT_OUT,
             )
             api_errors.extend(errs)
             if not data:
-                log("Gemini image generation failed for all discovered models — building Pillow backup")
-                for e in errs[-4:]:
-                    log(f"  gemini error: {e}")
+                quota_hit = any(
+                    getattr(gc, "is_quota_error", lambda s: "429" in str(s).lower()
+                            or "resource_exhausted" in str(s).lower())(e)
+                    for e in errs
+                )
+                if quota_hit:
+                    # gemini_client already logged one crisp 429 warning; fall straight through.
+                    pass
+                else:
+                    log("Gemini image generation failed for all discovered models — building Pillow backup")
+                    for e in errs[-4:]:
+                        log(f"  gemini error: {e}")
         except Exception as e:
             msg = f"{type(e).__name__}: {str(e)[:400]}"
             api_errors.append(msg)

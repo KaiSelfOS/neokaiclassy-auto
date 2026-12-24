@@ -141,10 +141,12 @@ def audit_workflow(repo: Path) -> None:
           "longform dry-run/real fresh_topic calls present")
     check("auto_publish_cleanup.py --dry-run --platforms youtube" in text,
           "shorts dry-run runs full publish verification")
-    check("longform_cron.py --dry-run --minutes 8" in text,
-          "longform dry-run invokes longform_cron full dry-run")
-    check("longform_cron.py --minutes 8 --min-free-mb 1500" in text,
-          "longform live invokes longform_cron with --minutes 8")
+    check("longform_cron.py --dry-run --minutes 5" in text,
+          "longform dry-run invokes longform_cron full dry-run (5 min reliable target)")
+    check("longform_cron.py --minutes 5 --min-free-mb 1500" in text,
+          "longform live invokes longform_cron with --minutes 5")
+    check('LONGFORM_RENDER_TIMEOUT_SEC: "2100"' in text,
+          "workflow sets longform render timeout to 2100s")
     check("for attempt in 1 2 3" in text and "git pull --rebase origin main" in text
           and "git push origin main" in text and "git add 'output/*history*.json'" in text,
           "history commit retry loop (3 attempts, rebase+push, only history files)")
@@ -275,8 +277,24 @@ def audit_longform() -> None:
           "longform_cron has no silent no-op dry-run exit")
     for token in ("validate_final_video", "ffprobe", "GITHUB_STEP_SUMMARY",
                   "--minutes", "RENDER_TIMEOUT", "ensure_fresh_script",
-                  "generate_local_thumbnail", "thumbnail", "videos().list"):
+                  "generate_local_thumbnail", "thumbnail", "videos().list",
+                  "=== RENDERER ERROR TAIL ===", "=== END RENDERER ERROR TAIL ===",
+                  "min(os.cpu_count() or 2, 3)", "2100"):
         check(token in src, f"longform_cron contains {token}")
+    rc = (SCRIPTS / "render_cartoon.py").read_text(encoding="utf-8")
+    check('CHUNK_PRESET = "veryfast"' in rc, "render_cartoon uses -preset veryfast for chunk encodes")
+    check("min(3, int(workers))" in rc and "min(3, args.workers)" in rc,
+          "render_cartoon safely allows up to 3 canvas workers")
+    check("[CHUNK_ERROR]" in rc and ("beat {bid:03d}" in rc or "beat {bid}" in rc)
+          and "captions failed at beat" in rc,
+          "render_cartoon has per-beat/per-chapter failure diagnostics")
+    tg = (SCRIPTS / "thumb_gen.py").read_text(encoding="utf-8")
+    gc = (SCRIPTS / "gemini_client.py").read_text(encoding="utf-8")
+    check("RESOURCE_EXHAUSTED" in gc and "is_quota_error" in gc
+          and ("is_quota_error" in tg or "quota_hit" in tg),
+          "Gemini image 429 RESOURCE_EXHAUSTED fails fast to backup thumbnail")
+    check("bright red corner badge" in tg.lower() or "badge_txt" in tg,
+          "thumb_gen backup has bright red badge/arrow comic hook")
     tree = ast.parse(src)
     run_fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "run"), None)
     check(run_fn is not None, "longform_cron run() exists")

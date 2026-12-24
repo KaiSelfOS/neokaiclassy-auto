@@ -283,6 +283,19 @@ def _is_transient(msg: str) -> bool:
     ))
 
 
+def _is_quota_or_billing(msg: str) -> bool:
+    """True for hard 429 RESOURCE_EXHAUSTED / quota / billing failures.
+
+    These will not recover by retrying another request on the same API key, so
+    image generation must fail fast into the Pillow backup path.
+    """
+    low = str(msg or "").lower()
+    return any(x in low for x in (
+        "429", "resource_exhausted", "resource exhausted", "quota",
+        "billing", "rate limit",
+    ))
+
+
 def _extract_json_text(text: str) -> str:
     t = str(text or "").strip()
     t = re.sub(r"^```(?:json)?\s*", "", t, flags=re.I)
@@ -433,7 +446,7 @@ def _generate_gemini_image_bytes(client: Any, model: str, prompt: str) -> bytes:
         except Exception as e:
             last_err = e
             msg = _err_text(e)
-            if _is_not_found(msg):
+            if _is_not_found(msg) or _is_quota_or_billing(msg):
                 break
     raise RuntimeError(f"generate_content image failed: {last_err}")
 
@@ -479,6 +492,12 @@ def generate_image_bytes(
             except Exception as e:
                 msg = _err_text(e)
                 errors.append(f"{model}: {msg}")
+                if _is_quota_or_billing(msg):
+                    log(
+                        f"Gemini image 429 RESOURCE_EXHAUSTED/quota on {model} — "
+                        "skipping retries and falling straight back to backup thumbnail"
+                    )
+                    return None, None, errors
                 log(f"image generation model={model} failed: {msg}")
                 if _is_not_found(msg):
                     break
@@ -496,7 +515,9 @@ __all__ = [
     "fetch_model_descriptors",
     "generate_image_bytes",
     "generate_text",
+    "is_quota_error",
     "make_client",
     "model_api_kind",
     "strip_prefix",
 ]
+is_quota_error = _is_quota_or_billing

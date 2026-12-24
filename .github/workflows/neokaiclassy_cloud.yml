@@ -313,6 +313,7 @@ jobs:
       DRY_RUN: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) && 'true' || 'false' }}
       PYTHONPATH: ${{ github.workspace }}/skills/mrbeast-cartoon/scripts
       LEMO_ANGLE: swiftshader
+      LONGFORM_RENDER_TIMEOUT_SEC: "2100"
     steps:
       - name: Print detected mode, schedule, dry_run and IST timestamp
         shell: bash
@@ -416,13 +417,13 @@ jobs:
           fi
           if [ ! -s output/scenes.json ]; then
             echo "output/scenes.json missing — generating fresh scene plan (script-only)..."
-            python3 scripts/generate_mrbeast_mission.py --script-only --minutes 8
+            python3 scripts/generate_mrbeast_mission.py --script-only --minutes 5
           fi
           if [ "${DRY_RUN}" = "true" ]; then
-            python3 scripts/longform_cron.py --dry-run --minutes 8
+            python3 scripts/longform_cron.py --dry-run --minutes 5
             echo "- History commit: skipped (dry_run=true, no history mutation)" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
           else
-            python3 scripts/longform_cron.py --minutes 8 --min-free-mb 1500
+            python3 scripts/longform_cron.py --minutes 5 --min-free-mb 1500
           fi
 
       - name: Commit updated story history (prevents repeats)
