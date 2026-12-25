@@ -38,6 +38,7 @@ if str(SCRIPTS) not in sys.path:
 
 import gemini_client as gc  # noqa: E402
 import shorts_story as ss  # noqa: E402
+import us_style  # noqa: E402
 
 SHORTS_HISTORY = OUT / "shorts_story_history.json"
 LONGFORM_HISTORY = OUT / "longform_story_history.json"
@@ -49,7 +50,7 @@ ALLOWED_ROLES = [
     "hook", "stake", "rule", "turn", "pressure", "resolve",
     "twist", "action", "nearmiss", "reveal", "payoff", "closing",
 ]
-CLOUD_LONGFORM_MINUTES = 8.0
+CLOUD_LONGFORM_MINUTES = 8.5
 MAX_GEMINI_ATTEMPTS = 3
 
 
@@ -241,13 +242,16 @@ def _signals_prompt_block(signals: dict) -> str:
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 2. Gemini fresh concept generation
-def _clean_lines(raw_lines) -> list[dict]:
+def _clean_lines(raw_lines, kind: str = "shorts") -> list[dict]:
     out: list[dict] = []
     for item in raw_lines or []:
         if not isinstance(item, dict):
             continue
         role = str(item.get("role") or "").strip().lower()
-        text = re.sub(r"\s+", " ", str(item.get("text") or "")).strip()
+        raw_text = re.sub(r"\s+", " ", str(item.get("text") or "")).strip()
+        if not raw_text:
+            continue
+        text = us_style.assert_us_copy(raw_text, where=f"generated {role} line")
         if role in ALLOWED_ROLES and text:
             out.append({"role": role, "text": text})
     if not out or out[0]["role"] != "hook":
@@ -258,6 +262,8 @@ def _clean_lines(raw_lines) -> list[dict]:
         raise ValueError(f"generated hook too long ({len(words)} words, max 14)")
     if (cfg.get("story") or {}).get("hook_requires_number", True) and not re.search(r"\d", out[0]["text"]):
         raise ValueError("generated hook must include a concrete number")
+    if kind == "longform" and "?" not in out[0]["text"]:
+        raise ValueError("long-form hook must be an immediate high-stakes HOOK QUESTION ending with '?'")
     for line in out:
         ss.assert_text_policy(line["text"], cfg, where=f"generated {line['role']} line")
     roles = {l["role"] for l in out}
@@ -283,12 +289,32 @@ def _build_prompt(used: list[str], kind: str, attempt: int, signals: dict,
     avoid_list = "\n".join(f"- {s}" for s in used[-80:]) or "- (none yet)"
     rejects = "\n".join(f"- {r}" for r in rejections[-4:]) or "- (none)"
     signals_block = _signals_prompt_block(signals)
-    duration = "6-10 minute long-form chaptered cartoon" if kind == "longform" else "35-second vertical Shorts story"
-    return f"""You are the head creative strategist for Neokaiclassy, a viral animated challenge channel.
+    if kind == "longform":
+        duration = "8.5-minute US long-form chaptered cartoon (4-5 chapters, ~1.5-2 minutes each)"
+        pacing_rules = """LONG-FORM RETENTION RULES (ZERO FLUFF):
+- 0-10s: Immediate high-stakes HOOK QUESTION (must end with "?") plus a visual curiosity gap. The first line must open the story. STRICTLY BANNED openers: "Hey guys", "Welcome back", "Welcome back to...", "In today's video", "Hello everyone", or any generic greeting/intro.
+- Every 30-45s: Escalating twist, countdown/stakes jump, or re-hook. Tight punchy sentences, zero filler, zero repetition.
+- Strong final 60s climax and a clear payoff that resolves the opening question.
+- The 12 story lines map onto escalating chapters: hook -> immediate question, stake -> curiosity gap/stakes, rule -> first trap, turn -> twist #1, pressure -> countdown/stakes jump (re-hook), resolve -> escalation, twist -> major plot twist, action -> final 60s climax, nearmiss -> climax obstacle, reveal -> payoff reveal, payoff -> clear payoff, closing -> final payoff beat."""
+    else:
+        duration = "35-55 second vertical US Shorts story"
+        pacing_rules = """SHORTS RETENTION RULES (ZERO DEAD AIR):
+- 0-2s: Instant chaos / shocking visual hook on frame 1 — the very first word and first line must slap immediately with a concrete number and chaos. No soft backstory, no greetings.
+- Rapid escalation every 5-8s: rule change, twist, countdown pressure, or stakes jump. Zero dead air, zero filler.
+- Punchy final payoff or seamless loop in the last two lines."""
+    return f"""You are the head creative strategist for Neokaiclassy, a viral animated challenge channel for a US YouTube audience.
 Invent ONE genuinely NEW, high-stakes, visually spectacular MrBeast-style challenge concept for a
 {duration} episode. Use the trend signals ONLY as loose cultural inspiration. NEVER copy a trend
 headline and NEVER stitch a raw trend phrase into a template like "Survive 24 Hours In The <headline>".
 Write an original, natural, human challenge concept with a concrete stake.
+
+{pacing_rules}
+
+US STYLE RULES (APPLY TO EVERY FIELD — title, hooks, script lines, description, tags):
+- American English spelling (color, favorite, center — never colour/favourite/centre).
+- USD only: always write money as "$" (e.g. "$50,000"), never other currencies.
+- US imperial units only: feet, miles, pounds, °F — never meters, kilometers, kilograms or Celsius.
+- Natural, fast, conversational US YouTube pacing.
 
 TREND SIGNALS (inspiration only):
 {signals_block}
@@ -304,7 +330,7 @@ Return ONLY a JSON object with this exact schema:
   "topic": "short novel setting/mechanic (3-6 words, e.g. 'Glass Bridge Vault')",
   "title": "natural punchy concrete challenge title, no 'Day N:' prefix, <=65 chars, must NOT be a stitched trend headline",
   "hooks": [
-    "hook 1: first-person spoken opening line with a concrete number, <=12 words",
+    "hook 1: the opening spoken line with a concrete number, <=14 words (long-form: a high-stakes HOOK QUESTION ending in '?')",
     "hook 2: a different fresh hook angle, <=14 words",
     "hook 3: a third fresh hook angle, <=14 words"
   ],
@@ -312,8 +338,8 @@ Return ONLY a JSON object with this exact schema:
   "prize": "$50,000",
   "twist": "one shocking rule change or physical twist",
   "spine_id": "unique_snake_case_id_for_this_story",
-  "description": "2-4 sentence SEO description in natural English with the challenge, stakes, twist and soft call to action (no banned clichés)",
-  "tags": ["12-15 relevant long-tail tags", "mrbeast challenge", "animated cartoon", "..."],
+  "description": "2-4 sentence SEO description in natural US English with the challenge, stakes, twist and soft call to action (no banned clichés)",
+  "tags": ["12-15 relevant long-tail US search tags", "mrbeast challenge", "animated cartoon", "..."],
   "lines": [
     {{"role": "hook", "text": "..."}},
     {{"role": "stake", "text": "..."}},
@@ -331,7 +357,8 @@ Return ONLY a JSON object with this exact schema:
 }}
 Rules: banned clichés ("like and subscribe", "smash that button", "wait for it", "don't blink", "hit that bell"),
 no forced CTAs, human conversational tone, concrete numbers, escalating stakes, decisive surprising payoff.
-The first story line must match hook 1 (with a number, <=14 words) and start with role "hook".
+The first story line must match hook 1 (with a number, <=14 words, and for long-form a question ending in "?")
+and start with role "hook".
 Attempt #{attempt}: be boldly different from every item in the avoid list and fix all prior rejections."""
 
 
@@ -351,13 +378,19 @@ def gemini_research(used: list[str], used_spines: set[str], kind: str, attempt: 
     log(f"Gemini exact model used: {model}")
     try:
         obj = _extract_json(text)
-        topic = str(obj.get("topic") or "").strip()
-        title = str(obj.get("title") or "").strip()
+        topic = us_style.assert_us_copy(str(obj.get("topic") or "").strip(), where="topic")
+        title = us_style.assert_us_copy(str(obj.get("title") or "").strip(), where="title")
         raw_hooks = obj.get("hooks") or []
         if isinstance(raw_hooks, str):
             raw_hooks = [raw_hooks]
-        hooks = [re.sub(r"\s+", " ", str(h)).strip() for h in raw_hooks if str(h or "").strip()]
-        primary_hook = str(obj.get("hook") or (hooks[0] if hooks else "")).strip()
+        hooks = []
+        for h in raw_hooks:
+            raw_h = re.sub(r"\s+", " ", str(h or "")).strip()
+            if raw_h:
+                hooks.append(us_style.assert_us_copy(raw_h, where="hook"))
+        primary_hook = us_style.assert_us_copy(
+            str(obj.get("hook") or (hooks[0] if hooks else "")).strip(), where="primary hook"
+        )
         if not hooks and primary_hook:
             hooks = [primary_hook]
         if len(hooks) < 3:
@@ -370,6 +403,10 @@ def gemini_research(used: list[str], used_spines: set[str], kind: str, attempt: 
         hook = hooks[0]
         if not topic or not title or not hook:
             raise ValueError("missing topic/title/hook")
+        if kind == "longform" and "?" not in hook:
+            raise ValueError("long-form hook must be a high-stakes HOOK QUESTION ending with '?'")
+        if not str(obj.get("prize") or "").strip().startswith("$"):
+            raise ValueError("prize must be in USD with a leading '$'")
 
         dup = is_duplicate(topic, title, hook, used)
         if dup:
@@ -382,19 +419,28 @@ def gemini_research(used: list[str], used_spines: set[str], kind: str, attempt: 
         spine_id = re.sub(r"[^a-z0-9_]+", "_", str(obj.get("spine_id") or _norm(topic)).lower()).strip("_")
         if spine_id in used_spines:
             raise ValueError(f"spine_id already used: {spine_id}")
-        lines = _clean_lines(obj.get("lines"))
+        lines = _clean_lines(obj.get("lines"), kind=kind)
         # Ensure the primary hook is the first story line and matches.
         if _norm(lines[0]["text"]) != _norm(hook):
             lines[0] = {"role": "hook", "text": hook}
-            lines = _clean_lines(lines)
+            lines = _clean_lines(lines, kind=kind)
 
-        prize = str(obj.get("prize") or "$50,000").strip()
-        twist = str(obj.get("twist") or "").strip()
-        description = re.sub(r"\n{3,}", "\n\n", str(obj.get("description") or "").strip())
+        prize = us_style.normalize_us_text(str(obj.get("prize") or "$50,000").strip())
+        if not prize.startswith("$"):
+            prize = "$" + re.sub(r"^[^0-9]+", "", prize)
+        twist = us_style.normalize_us_text(str(obj.get("twist") or "").strip())
+        description = us_style.normalize_us_text(
+            re.sub(r"\n{3,}", "\n\n", str(obj.get("description") or "").strip())
+        )
+        if us_style.find_banned_openers(description):
+            raise ValueError(f"banned generic intro in description: {us_style.find_banned_openers(description)[0]!r}")
         tags = obj.get("tags") or []
         if isinstance(tags, str):
             tags = [t.strip() for t in tags.split(",") if t.strip()]
-        tags = list(dict.fromkeys(str(t).strip() for t in tags if str(t).strip()))
+        tags = us_style.normalize_us_list([str(t).strip() for t in tags if str(t).strip()])
+        for t in tags:
+            if us_style.find_banned_openers(t):
+                raise ValueError(f"banned generic intro in tag {t!r}")
         if not description:
             description = (
                 f"{hook} {title}. A high-stakes animated challenge with a shocking twist: "

@@ -10,9 +10,9 @@
   "story": {
     "tone": "high_stakes_challenge",
     "tone_rules": {
-      "hook": "0-2s: concrete number(s) + immediate challenge premise; no soft backstory",
-      "body": "real twist, rule change, countdown pressure, or tough trade-off every 8-10s",
-      "payoff": "decisive, surprising or satisfying challenge winner/twist ending; no forced CTA"
+      "hook": "0-2s: instant chaos / shocking visual hook on frame 1 with concrete number(s) and immediate challenge premise; no soft backstory, no greetings",
+      "body": "rapid escalation every 5-8s: real twist, rule change, countdown pressure, or tough trade-off; zero dead air",
+      "payoff": "punchy decisive payoff or seamless loop; no forced CTA"
     },
     "hook_requires_number": true,
     "target_duration_sec": 35.0,
@@ -23,9 +23,15 @@
       2.0
     ],
     "open_loop_every_sec": [
-      8.0,
-      10.0
+      5.0,
+      8.0
     ],
+    "us_style": {
+      "locale": "en-US",
+      "currency": "USD",
+      "units": "imperial",
+      "spellings": "American English"
+    },
     "voice": "en-US-ChristopherNeural",
     "rate": "+0%",
     "pitch": "+0Hz",
@@ -35,6 +41,10 @@
       "closing"
     ],
     "banned_cliches": [
+      "hey guys",
+      "welcome back",
+      "what's up guys",
+      "hello everyone",
       "imagine",
       "in a world",
       "did you know",

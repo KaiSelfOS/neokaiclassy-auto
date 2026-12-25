@@ -2,16 +2,19 @@
 """Preflight audit for the Neokaiclassy YouTube automation pipeline.
 
 Checks
-  1. .github/workflows/neokaiclassy_cloud.yml is valid YAML with the 3 IST crons,
-     strict schedule -> job routing + workflow_dispatch mode routing, required
-     permissions/concurrency/timeouts, Node-24 action versions, full dry-run
-     render/verify path, and retrying history commit.
+  1. .github/workflows/neokaiclassy_cloud.yml is valid YAML with the exact 5 US
+     prime-time UTC crons (4 Shorts + 1 Long-form), strict schedule -> job
+     routing + workflow_dispatch mode routing, NY/IST timestamps, required
+     permissions/concurrency/timeouts, Node-24 action versions, 8.5-min native
+     720p@30fps FFmpeg long-form config, full dry-run render/verify path, and
+     retrying history commit.
   2. Every tracked*.py compiles; every significant pipeline module imports cleanly.
   3. Zero deprecated/hardcoded Gemini model IDs remain in tracked text files.
   4. Runtime tooling present: FFmpeg, ffprobe, Node, Playwright, Pillow, google-genai.
   5. longform_cron.py has no silent fake-success/empty-output path: dry-run must
-     render + ffprobe + thumbnail + report; render has an explicit timeout; no
-     subprocess.run without timeout across the pipeline scripts.
+     render + ffprobe + thumbnail + report; strict 1280x720@30fps + >=480s
+     validation; render has an explicit timeout; en-US metadata + TTS lock;
+     no subprocess.run without timeout across the pipeline scripts.
 
 Usage: python3 scripts/preflight_audit.py [--repo /path/to/repo]
 """
@@ -77,9 +80,10 @@ def audit_workflow(repo: Path) -> None:
 
     on = _workflow_on(doc)
     crons = [str(x.get("cron") or "") for x in (on.get("schedule") or [])]
-    expected_crons = {"15 23 * * *", "0 7 * * *", "15 11 * * *"}
-    check(set(crons) == expected_crons and len(crons) == 3,
-          "workflow has exact 3 IST crons", f"crons={crons}")
+    expected_crons = {"0 16 * * *", "30 18 * * *", "0 21 * * *", "30 23 * * *", "0 2 * * *"}
+    check(set(crons) == expected_crons and len(crons) == 5,
+          "workflow has exact 5 US prime-time UTC crons (4 Shorts + 1 Long-form)",
+          f"crons={crons}")
 
     wd = on.get("workflow_dispatch") or {}
     inputs = wd.get("inputs") or {}
@@ -107,18 +111,22 @@ def audit_workflow(repo: Path) -> None:
     s_if = str(shorts.get("if") or "")
     l_if = str(longform.get("if") or "")
     check("github.event_name == 'schedule'" in s_if
-          and "'15 23 * * *'" in s_if and "'15 11 * * *'" in s_if
-          and "'0 7 * * *'" not in s_if,
-          "shorts job routes only 15 23 / 15 11 crons", s_if[:160])
+          and "'0 16 * * *'" in s_if and "'30 18 * * *'" in s_if
+          and "'30 23 * * *'" in s_if and "'0 2 * * *'" in s_if
+          and "'0 21 * * *'" not in s_if,
+          "shorts job routes only the 4 Shorts crons (never Long-form 0 21)",
+          s_if[:200])
     check("inputs.mode == 'shorts'" in s_if and "inputs.mode == 'both'" in s_if,
           "shorts job respects inputs.mode=shorts/both")
-    check("github.event_name == 'schedule'" in l_if and "'0 7 * * *'" in l_if
-          and "'15 23 * * *'" not in l_if and "'15 11 * * *'" not in l_if,
-          "longform job routes only 0 7 cron", l_if[:160])
+    check("github.event_name == 'schedule'" in l_if and "'0 21 * * *'" in l_if
+          and "'0 16 * * *'" not in l_if and "'30 18 * * *'" not in l_if
+          and "'30 23 * * *'" not in l_if and "'0 2 * * *'" not in l_if,
+          "longform job routes only the 0 21 cron", l_if[:200])
     check("inputs.mode == 'longform'" in l_if and "inputs.mode == 'both'" in l_if,
           "longform job respects inputs.mode=longform/both")
 
-    for token in ("event_name", "schedule", "mode", "dry_run", "ist_now"):
+    for token in ("event_name", "schedule", "mode", "dry_run", "ny_now", "ist_now",
+                  "America/New_York", "Asia/Kolkata"):
         check(text.count(token) >= 2, f"workflow prints {token} at job start",
               f"occurrences={text.count(token)}")
 
@@ -141,12 +149,21 @@ def audit_workflow(repo: Path) -> None:
           "longform dry-run/real fresh_topic calls present")
     check("auto_publish_cleanup.py --dry-run --platforms youtube" in text,
           "shorts dry-run runs full publish verification")
-    check("longform_cron.py --dry-run --minutes 5" in text,
-          "longform dry-run invokes longform_cron full dry-run (5 min reliable target)")
-    check("longform_cron.py --minutes 5 --min-free-mb 1500" in text,
-          "longform live invokes longform_cron with --minutes 5")
+    check("longform_cron.py --dry-run --minutes 8.5" in text,
+          "longform dry-run invokes longform_cron full dry-run (8.5 min target)")
+    check("longform_cron.py --minutes 8.5 --min-free-mb 1500" in text,
+          "longform live invokes longform_cron with --minutes 8.5")
+    check("generate_mrbeast_mission.py --script-only --minutes 8.5" in text,
+          "longform workflow script fallback uses --minutes 8.5")
     check('LONGFORM_RENDER_TIMEOUT_SEC: "2100"' in text,
           "workflow sets longform render timeout to 2100s")
+    check('LONGFORM_RENDER_WORKERS: "2"' in text,
+          "workflow pins longform render workers to 2")
+    import yaml as _yaml
+    longform_txt = _yaml.safe_dump(longform)
+    check("playwright" not in longform_txt.lower() and "lemo" not in longform_txt.lower()
+          and "remotion" not in longform_txt.lower() and "video.mjs" not in longform_txt,
+          "longform job drops Chromium/lemo/Remotion video.mjs render deps")
     check("for attempt in 1 2 3" in text and "git pull --rebase origin main" in text
           and "git push origin main" in text and "git add 'output/*history*.json'" in text,
           "history commit retry loop (3 attempts, rebase+push, only history files)")
@@ -268,6 +285,15 @@ def audit_deprecated_models(repo: Path) -> None:
     tb = (SCRIPTS / "trend_brain.py").read_text(encoding="utf-8")
     check("Survive 24 Hours In The {" not in tb and "Last To Leave The {" not in tb,
           "trend_brain has no raw trend headline template stitching")
+    check('TREND_GEO = "US"' in tb and 'TREND_HL = "en-US"' in tb and 'TREND_GL = "US"' in tb
+          and "geo={geo}&hl={hl}&gl={gl}" in tb and "--geo-bypass-country" in tb,
+          "trend_brain trends pinned to US (geo=US, hl=en-US, gl=US)")
+    check('"categoryId": "24"' in ap and '"defaultLanguage": "en-US"' in ap
+          and '"defaultAudioLanguage": "en-US"' in ap,
+          "auto_publish_cleanup YouTube insert explicitly sets en-US + category 24")
+    pc = (SCRIPTS / "platform_creator.py").read_text(encoding="utf-8")
+    check('"language": "en-US"' in pc and '"default_audio_language": "en-US"' in pc,
+          "platform_creator Shorts metadata locks language en-US")
 
 
 def audit_longform() -> None:
@@ -279,12 +305,43 @@ def audit_longform() -> None:
                   "--minutes", "RENDER_TIMEOUT", "ensure_fresh_script",
                   "generate_local_thumbnail", "thumbnail", "videos().list",
                   "=== RENDERER ERROR TAIL ===", "=== END RENDERER ERROR TAIL ===",
-                  "min(os.cpu_count() or 2, 3)", "2100"):
+                  "min(os.cpu_count() or 2, 2)", "2100"):
         check(token in src, f"longform_cron contains {token}")
+    for token in ("DEFAULT_MINUTES = 8.5", "min(2, int(override))",
+                  'if info.get("width") != 1280 or info.get("height") != 720:',
+                  "abs(float(fps) - 30.0)", "min_dur = 480.0",
+                  '"categoryId": "24"', '"defaultLanguage": "en-US"',
+                  '"defaultAudioLanguage": "en-US"', '"language": "en-US"',
+                  '"default_audio_language": "en-US"'):
+        check(token in src, f"longform_cron enforces native 720p@30fps/en-US: {token}")
     rc = (SCRIPTS / "render_cartoon.py").read_text(encoding="utf-8")
     check('CHUNK_PRESET = "veryfast"' in rc, "render_cartoon uses -preset veryfast for chunk encodes")
-    check("min(3, int(workers))" in rc and "min(3, args.workers)" in rc,
-          "render_cartoon safely allows up to 3 canvas workers")
+    check("WORKER_CAP = 2" in rc and "min(WORKER_CAP, int(workers or 1))" in rc
+          and "min(WORKER_CAP, args.workers)" in rc,
+          "render_cartoon caps cloud workers at 2")
+    check("W, H = 1280, 720" in rc and "FPS = 30" in rc,
+          "render_cartoon native HD geometry is 1280x720 @ 30fps")
+    check("zoompan=z=" in rc and "fade=t=in" in rc and "fade=t=out" in rc
+          and "render_motion_chunk" in rc and "render_canvas_still" in rc
+          and "render_card_still" in rc,
+          "render_cartoon uses native Pillow keyframes + FFmpeg zoompan/shake/flash motion")
+    check('VOICE = "en-US-' in rc,
+          "render_cartoon TTS voice locked to en-US")
+    check("core/render/video.mjs" not in rc and "remotion" not in rc.lower()
+          and "lemo" not in rc.lower(),
+          "render_cartoon removed Chromium/lemo/Remotion video renderer calls")
+    sa = (SCRIPTS / "shorts_audio.py").read_text(encoding="utf-8")
+    check('VOICE = "en-US-' in sa and 'startswith("en-US-")' in sa,
+          "shorts_audio TTS voice locked to en-US")
+    gm = (SCRIPTS / "generate_mrbeast_mission.py").read_text(encoding="utf-8")
+    check("Language: en-US" in gm and "1280x720, 30 fps" in gm,
+          "generate_mrbeast_mission metadata locks en-US + 1280x720@30fps")
+    us = SCRIPTS / "us_style.py"
+    check(us.exists() and "normalize_us_text" in us.read_text(encoding="utf-8"),
+          "us_style.py normalizer/guard present for US copy")
+    ep = (SCRIPTS / "episode_script.py").read_text(encoding="utf-8")
+    check("n_chapters = max(4, min(5" in ep,
+          "episode_script plans 4-5 chapters for 8.5-min long-form")
     check("[CHUNK_ERROR]" in rc and ("beat {bid:03d}" in rc or "beat {bid}" in rc)
           and "captions failed at beat" in rc,
           "render_cartoon has per-beat/per-chapter failure diagnostics")

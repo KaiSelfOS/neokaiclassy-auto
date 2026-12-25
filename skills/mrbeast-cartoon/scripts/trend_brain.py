@@ -44,7 +44,11 @@ VAULT_PATH = OUT / "offline_vault.json"
 INSPIRATION_PATH = OUT / "inspiration.json"
 HISTORY_PATH = OUT / "trend_brain_history.jsonl"
 
-TRENDS_RSS = "https://trends.google.com/trending/rss?geo={geo}"
+TRENDS_RSS = "https://trends.google.com/trending/rss?geo={geo}&hl={hl}&gl={gl}"
+# Pinned to United States trends for the US audience pipeline.
+TREND_GEO = "US"
+TREND_HL = "en-US"
+TREND_GL = "US"
 UA = ("Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36")
 NICHE_WORDS = [
@@ -96,9 +100,14 @@ def read_url(url: str, timeout: float = 12.0) -> bytes:
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 1. Signals: Google Trends RSS
-def fetch_trends(geo: str = "US", timeout: float = 12.0) -> dict:
-    url = TRENDS_RSS.format(geo=geo)
-    out = {"ok": False, "geo": geo, "url": url, "topics": [], "error": None}
+def fetch_trends(geo: str = TREND_GEO, hl: str = TREND_HL, gl: str = TREND_GL,
+                 timeout: float = 12.0) -> dict:
+    geo = TREND_GEO if not geo else geo
+    hl = hl or TREND_HL
+    gl = gl or TREND_GL
+    url = TRENDS_RSS.format(geo=geo, hl=hl, gl=gl)
+    out = {"ok": False, "geo": geo, "hl": hl, "gl": gl, "url": url, "topics": [], "error": None}
+    log(f"US trends pinned: geo=US hl=en-US gl=US (request geo={geo} hl={hl} gl={gl})")
     try:
         raw = read_url(url, timeout=timeout)
         root = ET.fromstring(raw)
@@ -136,11 +145,12 @@ DEFAULT_QUERIES = [
 
 
 def fetch_youtube_videos(queries: list[str], per_query: int = 8, timeout: float = 45.0) -> dict:
-    out = {"ok": False, "queries": [], "videos": [], "errors": []}
+    out = {"ok": False, "hl": TREND_HL, "gl": TREND_GL, "queries": [], "videos": [], "errors": []}
     seen = {}
     for q in queries[:5]:
         cmd = [
             "yt-dlp", "--flat-playlist", "--dump-json", "--no-warnings",
+            "--geo-bypass-country", TREND_GEO,
             f"ytsearch{max(3, min(12, per_query))}:{q}",
         ]
         try:
@@ -633,7 +643,7 @@ def load_episode_context() -> tuple[dict, dict]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="48h Trend Brain -> output/strategy.json")
-    ap.add_argument("--geo", default="US", help="Google Trends region (default US)")
+    ap.add_argument("--geo", default=TREND_GEO, help="Google Trends region (pinned US)")
     ap.add_argument("--offline", action="store_true", help="skip network, use offline vault/episode")
     ap.add_argument("--dry-run", action="store_true", help="print strategy summary, do not overwrite strategy.json")
     ap.add_argument("--no-studio", action="store_true", help="skip YouTube Studio Playwright scrape")
@@ -652,7 +662,7 @@ def main() -> int:
         studio_res = {"available": False, "logged_in": False, "metrics": {}, "top_titles": [],
                       "note": "offline mode", "checked_at": now_iso()}
     else:
-        trends_res = fetch_trends(geo=args.geo, timeout=args.timeout)
+        trends_res = fetch_trends(geo=TREND_GEO, hl=TREND_HL, gl=TREND_GL, timeout=args.timeout)
         yt_res = fetch_youtube_videos(DEFAULT_QUERIES, per_query=8, timeout=45.0)
         studio_res = fetch_studio_metrics() if (not args.no_studio) else {
             "available": False, "logged_in": False, "metrics": {}, "top_titles": [],
@@ -801,7 +811,7 @@ def main() -> int:
             "youtube_error": "; ".join((yt_res.get("errors") or [])[:3]) or None,
         },
         "source_refs": [
-            TRENDS_RSS.format(geo=args.geo),
+            TRENDS_RSS.format(geo=TREND_GEO, hl=TREND_HL, gl=TREND_GL),
             "yt-dlp ytsearch: " + ", ".join(DEFAULT_QUERIES),
             "YouTube Studio analytics via auth/browser_profile" if studio_res.get("available") else "YouTube Studio: not connected",
         ],

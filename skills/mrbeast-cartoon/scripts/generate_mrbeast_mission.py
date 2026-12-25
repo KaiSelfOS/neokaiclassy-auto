@@ -432,8 +432,8 @@ Thumbnail: thumbnail.jpg
 Episode Plan: episode.json
 Category: Entertainment
 Audience: Not made for kids
-Language: English
-Duration: {dur_label} ({round(float(episode.get('duration') or 0), 1)}s), 1920x1080, 30 fps
+Language: en-US
+Duration: {dur_label} ({round(float(episode.get('duration') or 0), 1)}s), 1280x720, 30 fps
 Chapters ({len(chapters)}):
 {chapters_txt}
 Description: {yt_desc}
@@ -554,7 +554,7 @@ def build_mission_kit(target_minutes: float | None = None, force_day: int | None
         or strat.get("active_episode", {}).get("topic") or "Fresh Challenge"
     ).strip()
     minutes = float(target_minutes if target_minutes is not None else (
-        strat.get("episode_minutes") or prev_episode.get("target_minutes") or 5
+        strat.get("episode_minutes") or prev_episode.get("target_minutes") or 8.5
     ))
 
     OUT.mkdir(parents=True, exist_ok=True)
@@ -587,7 +587,7 @@ def build_mission_kit(target_minutes: float | None = None, force_day: int | None
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Build dynamic MrBeast full-episode plan + thumbnail kit")
     ap.add_argument("--minutes", type=float, default=None,
-                    help="target full-episode minutes (default: strategy episode_minutes or 5)")
+                    help="target full-episode minutes (default: strategy episode_minutes or 8.5)")
     ap.add_argument("--day", type=int, default=None, help="override mission day")
     ap.add_argument("--script-only", action="store_true",
                     help="only rebuild output/scenes.json + output/episode.json (skip thumbnail/copy)")

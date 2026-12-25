@@ -8,7 +8,7 @@ Flow
   3. Verify YouTube auth from auth/youtube_token.json (refresh + channel check).
      Invalid/missing token blocks the run before any heavy upload/deletion.
   4. Render the chunked cartoon via scripts/render_cartoon.py --workers W --minutes N
-     (W = max(1, min(os.cpu_count() or 2, 3))).
+     (W = max(1, min(os.cpu_count() or 2, 2))).
   5. Validate the rendered MP4 with ffprobe (duration, video+audio streams, size).
      Invalid output exits non-zero — no upload, no fake success.
   6. Upload output/final_episode.mp4 through the free YouTube Data API v3 using
@@ -77,7 +77,7 @@ SUMMARY_MD = OUT / "longform_summary.md"
 EXPECTED_CHANNEL_TITLE = "Neokaiclassy"
 EXPECTED_CHANNEL_ID = "UCHRvPg4DcjEkXodnk2t-4eA"
 DEFAULT_MIN_FREE_MB = 5500.0
-DEFAULT_MINUTES = 5.0
+DEFAULT_MINUTES = 8.5
 MAX_CLOUD_MINUTES = 10.0
 CLEANUP_DIR_NAMES = {"tmp_episode", "tmp_episode_smoke"}
 RENDER_TIMEOUT = int(os.environ.get("LONGFORM_RENDER_TIMEOUT_SEC", "2100"))
@@ -115,11 +115,11 @@ def stage(name: str, msg: str = "") -> None:
 
 
 def render_workers() -> int:
-    """Bounded parallel canvas workers: max(1, min(cpu_count or 2, 3))."""
+    """Bounded parallel keyframe render workers: max(1, min(cpu_count or 2, 2))."""
     override = os.environ.get("LONGFORM_RENDER_WORKERS", "").strip()
     if override.isdigit() and int(override) >= 1:
-        return max(1, min(3, int(override)))
-    return max(1, min(os.cpu_count() or 2, 3))
+        return max(1, min(2, int(override)))
+    return max(1, min(os.cpu_count() or 2, 2))
 
 
 def _tail_lines(path: Path, max_lines: int = 100, max_line_chars: int = 500) -> list[str]:
@@ -293,8 +293,8 @@ def ensure_fresh_script(minutes: float, dry_run: bool) -> dict:
     need_script = not (isinstance(scenes, list) and len(scenes) > 0 and isinstance(episode, dict)
                        and episode.get("title") and episode.get("chapters"))
     if need_script:
-        stage("script", f"scenes/episode missing — building script plan for {minutes:.0f} min")
-        cmd = [sys.executable, str(SCRIPT_BUILDER), "--script-only", "--minutes", str(int(round(minutes)))]
+        stage("script", f"scenes/episode missing — building script plan for {minutes:g} min")
+        cmd = [sys.executable, str(SCRIPT_BUILDER), "--script-only", "--minutes", f"{minutes:g}"]
         run_checked(cmd, "generate_mrbeast_mission.py", timeout=180, cwd=str(BASE), log_file=LOG_FILE)
         scenes = _load_json(SCENES_JSON, []) or []
         episode = _load_json(EPISODE_JSON, {}) or {}
@@ -419,7 +419,8 @@ def build_longform_metadata(metadata_path: Path = META_TXT, episode_path: Path =
         "tags": tags[:15],
         "category_id": "24",
         "made_for_kids": False,
-        "language": "en",
+        "language": "en-US",
+        "default_audio_language": "en-US",
         "visibility": visibility,
         "hook": hook or title,
         "gemini_model": str(ep.get("gemini_model") or fresh.get("gemini_model") or "unknown"),
@@ -427,15 +428,30 @@ def build_longform_metadata(metadata_path: Path = META_TXT, episode_path: Path =
     }
 
 
+def _parse_rate(rate) -> float | None:
+    try:
+        s = str(rate or "").strip()
+        if not s:
+            return None
+        if "/" in s:
+            a, b = s.split("/", 1)
+            bf = float(b)
+            return float(a) / bf if bf else None
+        return float(s)
+    except Exception:
+        return None
+
+
 def probe_video(path: Path) -> dict:
     info = {"path": str(path), "bytes": 0, "duration": 0.0, "has_video": False,
-            "has_audio": False, "width": None, "height": None, "error": None}
+            "has_audio": False, "width": None, "height": None, "fps": None, "error": None}
     try:
         if path.exists() and path.is_file():
             info["bytes"] = path.stat().st_size
         r = subprocess.run(
             ["ffprobe", "-v", "error", "-show_entries",
-             "format=duration,size:stream=codec_type,codec_name,width,height",
+             "format=duration,size:stream=codec_type,codec_name,width,height,"
+             "avg_frame_rate,r_frame_rate",
              "-of", "json", str(path)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60,
         )
@@ -449,6 +465,7 @@ def probe_video(path: Path) -> dict:
                 info["has_video"] = True
                 info["width"] = st.get("width")
                 info["height"] = st.get("height")
+                info["fps"] = _parse_rate(st.get("avg_frame_rate")) or _parse_rate(st.get("r_frame_rate"))
             elif st.get("codec_type") == "audio":
                 info["has_audio"] = True
     except subprocess.TimeoutExpired:
@@ -459,6 +476,7 @@ def probe_video(path: Path) -> dict:
 
 
 def validate_final_video(path: Path, minutes: float) -> tuple[bool, dict, str]:
+    """Strict cloud verification: native 1280x720, 30fps, video+audio, duration >= 480s."""
     info = probe_video(path)
     if info.get("error"):
         return False, info, f"ffprobe error: {info['error']}"
@@ -470,9 +488,19 @@ def validate_final_video(path: Path, minutes: float) -> tuple[bool, dict, str]:
         return False, info, "missing video stream"
     if not info["has_audio"]:
         return False, info, "missing audio stream"
-    min_dur = min(60.0, max(20.0, minutes * 60.0 * 0.5))
-    if info["duration"] < min_dur:
-        return False, info, f"duration too short ({info['duration']}s < {min_dur}s)"
+    if info.get("width") != 1280 or info.get("height") != 720:
+        return False, info, f"resolution must be native 1280x720 (got {info.get('width')}x{info.get('height')})"
+    fps = info.get("fps")
+    if fps is None or abs(float(fps) - 30.0) > 0.05:
+        return False, info, f"frame rate must be 30fps (got {fps})"
+    if minutes >= 8.0:
+        min_dur = 480.0
+        if info["duration"] < min_dur:
+            return False, info, f"duration too short ({info['duration']}s < {min_dur}s)"
+    else:
+        min_dur = max(20.0, minutes * 60.0 * 0.5)
+        if info["duration"] < min_dur:
+            return False, info, f"duration too short ({info['duration']}s < {min_dur}s)"
     max_dur = minutes * 60.0 + 60.0 if minutes else 0
     if max_dur and info["duration"] > max_dur:
         return False, info, f"duration {info['duration']}s exceeds cap {minutes}m (+60s)"
@@ -681,8 +709,9 @@ def upload_longform(clip_path: Path = FINAL_MP4, meta: dict | None = None, creds
             "title": str(meta["title"])[:100],
             "description": str(meta.get("description") or "")[:5000],
             "tags": list(meta.get("tags") or [])[:15],
-            "categoryId": str(meta.get("category_id") or "24"),
-            "defaultLanguage": str(meta.get("language") or "en"),
+            "categoryId": "24",
+            "defaultLanguage": "en-US",
+            "defaultAudioLanguage": "en-US",
         },
         "status": {
             "privacyStatus": visibility,
@@ -926,7 +955,7 @@ def run(args) -> int:
         f"workers={render_workers()} timeout={RENDER_TIMEOUT}s "
         f"channel={EXPECTED_CHANNEL_TITLE!r} ({EXPECTED_CHANNEL_ID}) log={LOG_FILE}"
     )
-    stage("start", f"dry_run={args.dry_run} target={minutes:.0f} min")
+    stage("start", f"dry_run={args.dry_run} target={minutes:g} min")
 
     # 1) fresh topic + script plan (never a silent no-op; generates if missing)
     try:
@@ -980,7 +1009,7 @@ def run(args) -> int:
         ok, probe, reason = validate_final_video(FINAL_MP4, minutes)
         log(f"DRY-RUN ffprobe: ok={ok} reason={reason} duration={probe.get('duration')}s "
             f"bytes={probe.get('bytes')} video={probe.get('has_video')} audio={probe.get('has_audio')} "
-            f"{probe.get('width')}x{probe.get('height')}")
+            f"{probe.get('width')}x{probe.get('height')}@{probe.get('fps')}fps")
         if not ok:
             log(f"DRY_RUN_OUTPUT_INVALID: {reason} — no upload, no deletion")
             _write_summary(_compact_summary(
@@ -1044,7 +1073,7 @@ def run(args) -> int:
     ok, probe, reason = validate_final_video(FINAL_MP4, minutes)
     log(f"ffprobe: ok={ok} reason={reason} duration={probe.get('duration')}s bytes={probe.get('bytes')} "
         f"video={probe.get('has_video')} audio={probe.get('has_audio')} "
-        f"{probe.get('width')}x{probe.get('height')}")
+        f"{probe.get('width')}x{probe.get('height')}@{probe.get('fps')}fps")
     if not ok:
         log(f"RENDER_OUTPUT_INVALID: {reason} — upload skipped, media kept")
         return 4
@@ -1123,7 +1152,7 @@ def main() -> int:
     ap.add_argument("--check-auth", action="store_true",
                     help="verify token/channel via YouTube Data API then exit; no render/upload/delete")
     ap.add_argument("--minutes", type=float, default=DEFAULT_MINUTES,
-                    help=f"cloud long-form target minutes (default {DEFAULT_MINUTES:.0f}, capped at {MAX_CLOUD_MINUTES:.0f})")
+                    help=f"cloud long-form target minutes (default {DEFAULT_MINUTES:g}, capped at {MAX_CLOUD_MINUTES:g})")
     ap.add_argument("--min-free-mb", type=float, default=DEFAULT_MIN_FREE_MB,
                     help=f"Storage Guard free-space reserve before render (default {DEFAULT_MIN_FREE_MB:.0f} MB)")
     ap.add_argument("--visibility", default="public", choices=["public", "unlisted", "private"],

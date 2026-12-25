@@ -22,6 +22,9 @@ import sys
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parents[1]
+if str(BASE / "scripts") not in sys.path:
+    sys.path.insert(0, str(BASE / "scripts"))
+import us_style  # noqa: E402
 CONFIG_PATH = BASE / "config" / "shorts_style.json"
 STORY_HISTORY_PATH = BASE / "output" / "shorts_story_history.json"
 
@@ -269,6 +272,7 @@ def spawn_lines(spine: dict, episode: dict, strategy: dict) -> list[dict]:
             text = str(template).format(**ctx).strip()
         except (KeyError, ValueError, IndexError):
             text = str(template).strip()
+        text = us_style.normalize_us_text(text)
         out.append({"role": role, "text": text})
     return out
 
@@ -528,6 +532,7 @@ def generate_emotional_story(
     target = float(target_duration or story_cfg.get("target_duration_sec") or 35.0)
 
     for idx, line in enumerate(lines):
+        line["text"] = us_style.assert_us_copy(line["text"], where=f"story line {idx + 1} ({line['role']})")
         line["index"] = idx
         line["pause_before"] = "dramatic" if line["role"] in (story_cfg.get("dramatic_before_roles") or []) else "normal"
         line["words"] = _split_text_words(line["text"])

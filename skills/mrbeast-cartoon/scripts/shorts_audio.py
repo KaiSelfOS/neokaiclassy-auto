@@ -27,6 +27,8 @@ BASE = Path(__file__).resolve().parents[1]
 ASSETS = BASE / "assets"
 BGM_DIR = ASSETS / "bgm"
 SR = 48000
+# Locked high-energy American English voice for US audience TTS.
+VOICE = "en-US-ChristopherNeural"
 
 
 class ShortsAudioError(RuntimeError):
@@ -149,7 +151,9 @@ def synthesize_story_tts(story: dict, work_dir: Path, cfg: dict) -> list[dict]:
     """Synthesize each story line at strict 1.0x speed (rate +0%) with word timings."""
     work_dir.mkdir(parents=True, exist_ok=True)
     story_cfg = cfg["story"]
-    voice = story.get("voice") or story_cfg.get("voice") or "en-US-ChristopherNeural"
+    voice = story.get("voice") or story_cfg.get("voice") or VOICE
+    if not str(voice).startswith("en-US-"):
+        voice = VOICE
     rate = story.get("rate") or story_cfg.get("rate") or "+0%"
     pitch = story_cfg.get("pitch") or "+0Hz"
     volume = story_cfg.get("volume") or "+0%"

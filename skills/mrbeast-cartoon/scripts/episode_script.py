@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Dynamic multi-act episode builder for the MrBeast-style cartoon series.
 
-Builds a full 20-40+ minute episode script as a flat beat list that alternates
-3.0s canvas beats (lemo-opuscar film) and 2.0s Remotion cards. The episode is
-split into 4-5 minute chapters so render_cartoon.py can render, encode and
-clean up one low-RAM chapter chunk at a time.
+Builds a full episode script as a flat beat list of native 1280x720 motion-comic
+beats (3.0s panels + 2.0s cards). Cloud 8.5-minute episodes are split into
+4-5 chapters (~1.5-2 minutes each) so render_cartoon.py can render, encode and
+clean up one low-RAM chapter chunk at a time with native FFmpeg motion.
 
-Each chapter follows the full MrBeast formula: cold open -> stakes -> multiple
-escalating rounds -> scoreboard / cash counter cards -> plot twist -> cliffhanger
-(and a final CTA chapter).
+Each chapter follows the US high-retention formula: immediate hook question ->
+escalating stakes -> rapid twists/re-hooks every 30-45s -> scoreboard/cash
+cards -> final 60s climax + clear payoff.
 """
 from __future__ import annotations
 
@@ -225,20 +225,20 @@ def build_chapter_canvas(tpl, chapter_no, day, n_canvas, prize, state, next_titl
         pal = palettes[(i + chapter_no) % len(palettes)]
         return vis, scene, pal
 
-    # ── intro (first 6 beats) ───────────────────────────────────────────────
+    # ── intro (first 6 beats): 0-10s hook question + curiosity gap ──────────
     intro = [
-        (f"WELCOME TO DAY {day}!", tpl["title"].upper(),
-         f"Welcome back to Day {day}! Today {hero} faces {rival} for {prize}!", "hype", "mic"),
+        ("HOOK QUESTION", f"{prize} ON THE LINE",
+         f"Can {hero} beat {rival} for {prize} in 10 seconds?", "shock", "timer"),
         (tpl["title"].upper(), f"{prize} ON THE LINE",
-         f"This is {tpl['title']}! Every round gets faster and every trap gets meaner.", "grin", "briefcase"),
+         f"One mistake in the {place}, and {prize} disappears. Watch this!", "hype", "briefcase"),
         ("BEAT THE PRO!", f"WIN {prize}",
          f"Beat {rival} in the {place}, and {prize} goes straight to {hero}!", "serious", "cash"),
         (f"{hero_u} VS {rival_u}", "ROOKIE VS LEGEND",
-         f"{rival} is a legend. {hero} is an absolute rookie. That is the whole problem.", "smirk", "mic"),
+         f"{rival} is a legend. {hero} is a rookie. That gap is about to flip!", "smirk", "mic"),
         ("HOST CAM", tpl["prop_word"].upper(),
          f"I am hosting with a {tpl['prop_word']}, and yes, I am terrified.", "shock", "timer"),
         ("ROUND 1", "LET'S GO!",
-         "Round one starts right now. Let's see who cracks first!", "hype", "briefcase"),
+         "Round one starts right now. First mistake loses everything!", "hype", "briefcase"),
     ]
     for i, (co, sub, nar, expr, prop) in enumerate(intro[: n_canvas]):
         vis, scene, pal = cycle_at(i)
@@ -299,12 +299,12 @@ def build_chapter_canvas(tpl, chapter_no, day, n_canvas, prize, state, next_titl
         ("Hold on! The scoreboard just changed! We are NOT done yet!", "WAIT WHAT?!", "SCORE CHANGED", "shock", "mic"),
     ]
     closing_lines = [
-        (f"We are running out of time in the {place}!", "TIME'S ALMOST UP!", f"SCORE {state['h']}-{state['p']}", "shock", "timer"),
-        (f"The score is {state['h']} to {state['p']}, and nobody knows what happens next!", f"{state['h']} TO {state['p']}", "THIS IS CLOSE", "serious", "mic"),
-        (f"{tpl['twist']} changes EVERYTHING for {hero}!", "EVERYTHING!", "GAME CHANGER", "shock", "briefcase"),
-        (f"Next chapter: {next_title}! Do NOT miss what happens next!", "NEXT CHAPTER", next_title.upper(), "hype", "briefcase"),
-        (f"Subscribe and tag MrBeast so he sees {hero} beat {rival}!", "TAG @MRBEAST", "SUBSCRIBE", "grin", "mic"),
-        ("The final round is about to start. I am not ready!", "FINAL ROUND", "HERE WE GO", "hype", "cash"),
+        (f"Ten seconds left in the {place}!", "TIME'S ALMOST UP!", f"SCORE {state['h']}-{state['p']}", "shock", "timer"),
+        (f"The score is {state['h']} to {state['p']}, and one move decides {prize}!", f"{state['h']} TO {state['p']}", "THIS IS CLOSE", "serious", "mic"),
+        (f"{tpl['twist']} changes EVERYTHING for {hero}!", "EVERYTHING!", "TWIST HELD", "shock", "briefcase"),
+        (f"Next chapter: {next_title}! The stakes just doubled!", "NEXT CHAPTER", next_title.upper(), "hype", "briefcase"),
+        (f"One final trap stands between {hero} and {prize}!", "FINAL TRAP", "HERE WE GO", "hype", "cash"),
+        ("The final round starts now. Nobody is ready for this!", "FINAL ROUND", "HERE WE GO", "hype", "cash"),
     ]
 
     # ── main rounds loop ────────────────────────────────────────────────────
@@ -313,8 +313,8 @@ def build_chapter_canvas(tpl, chapter_no, day, n_canvas, prize, state, next_titl
 
     twist_done = False
     while can_add(5):
-        # insert the mid-chapter plot twist around the 5th round
-        if round_no >= 5 and not twist_done and can_add(4):
+        # insert the mid-chapter plot twist / re-hook every 30-45s
+        if round_no >= 3 and not twist_done and can_add(4):
             for j, (nar, co, sub, expr, prop) in enumerate(twist_lines):
                 idx = len(out)
                 vis, scene, pal = cycle_at(idx)
@@ -340,7 +340,7 @@ def build_chapter_canvas(tpl, chapter_no, day, n_canvas, prize, state, next_titl
         # 2. action
         idx = len(out)
         vis, scene, pal = cycle_at(idx)
-        add(vis, scene, pal, rnd.choice(["GO GO GO!", "HERE WE GO!", "WAIT FOR IT!", "OH NO!"]),
+        add(vis, scene, pal, rnd.choice(["GO GO GO!", "HERE WE GO!", "NOW!", "OH NO!"]),
             gadget.upper(), action_lines[counters["action"] % len(action_lines)], "hype", "mic")
         counters["action"] += 1
         # 3. contestant reaction
@@ -375,16 +375,16 @@ def build_chapter_canvas(tpl, chapter_no, day, n_canvas, prize, state, next_titl
         add(vis, scene, pal, co, sub, nar, expr, prop, sfx="sparkle")
         twist_idx = idx
 
-    # fill any remaining room before the closing cliffhanger with twisty filler
+    # fill any remaining room before the closing cliffhanger with escalating stakes
     filler_lines = [
-        f"Twist after twist! The {gadget} is doing things I did not know physics allowed.",
+        f"The {gadget} just doubled its speed. {hero} has one shot left!",
         f"{hero} is still standing, and {rival} is starting to sweat!",
-        f"The crowd cannot believe it! Neither can I, and I am holding the {tpl['prop_word']}!",
-        f"Wait, is the {place} getting bigger? Somebody check the walls!",
-        f"{hero} just found a secret lever behind the {gadget}!",
-        f"{rival} is calling for a rematch, but the rules say NO TAKEBACKS!",
-        f"That landing was so loud my headphones fell off!",
-        f"If you blink in the {place}, you miss a whole miracle!",
+        f"The crowd is on its feet and {prize} is right there on the line!",
+        f"Wait, the {place} just changed the rules again!",
+        f"{hero} just found a hidden lever behind the {gadget}!",
+        f"{rival} wants a rematch, but the rules say NO TAKEBACKS!",
+        f"That landing shook the whole arena!",
+        f"Stakes jump again: lose this round and {prize} is gone!",
     ]
     while len(out) < n_canvas - closing_reserve:
         idx = len(out)
@@ -403,7 +403,7 @@ def build_chapter_canvas(tpl, chapter_no, day, n_canvas, prize, state, next_titl
     while len(out) < n_canvas:
         idx = len(out)
         vis, scene, pal = cycle_at(idx)
-        add(vis, scene, pal, "DON'T BLINK!", "NEXT UP", "Wait for it! This episode is just getting started!",
+        add(vis, scene, pal, "FINAL SECONDS!", "NEXT UP", "One last move and the whole score flips!",
             "hype", "briefcase")
 
     if twist_idx is None:
@@ -418,7 +418,11 @@ def build_chapter_canvas(tpl, chapter_no, day, n_canvas, prize, state, next_titl
 def build_episode(day: int, target_minutes: float = 30.0, tag: str | None = None):
     """Build full episode. Returns {'scenes': [...], 'episode': {...}}."""
     target_sec = max(30.0, float(target_minutes) * 60.0)
-    n_chapters = max(1, int(round(target_sec / 252.0)))
+    if target_sec >= 240.0:
+        # Cloud long-form: 4-5 chapters of ~1.5-2 minutes each.
+        n_chapters = max(4, min(5, int(math.ceil(target_sec / 120.0))))
+    else:
+        n_chapters = max(1, int(round(target_sec / 252.0)))
     ch_target = target_sec / n_chapters
     n_canvas = max(20, int(round((ch_target - 6.0) / CANVAS_DUR)))
     day_tag = tag or f"DAY {day}"

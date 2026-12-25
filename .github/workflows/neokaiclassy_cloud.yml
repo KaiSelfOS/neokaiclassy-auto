@@ -2,10 +2,12 @@ name: Neokaiclassy Cloud Pipeline
 
 on:
   schedule:
-    # IST = UTC + 5:30
-    - cron: "15 23 * * *"   # 4:45 AM IST daily  -> Shorts ONLY
-    - cron: "15 11 * * *"   # 4:45 PM IST daily  -> Shorts ONLY
-    - cron: "0 7 * * *"     # 12:30 PM IST daily -> Long-form ONLY
+    # US prime-time (EST = UTC-5; IST = UTC+5:30) — 4 Shorts + 1 Long-form/day
+    - cron: "0 16 * * *"    # 11:00 AM EST / 9:30 PM IST  -> Shorts ONLY
+    - cron: "30 18 * * *"   # 1:30 PM EST  / 12:00 AM IST -> Shorts ONLY
+    - cron: "0 21 * * *"    # 4:00 PM EST  / 2:30 AM IST  -> Long-form ONLY (8.5 min)
+    - cron: "30 23 * * *"   # 6:30 PM EST  / 5:00 AM IST  -> Shorts ONLY
+    - cron: "0 2 * * *"     # 9:00 PM EST  / 7:30 AM IST  -> Shorts ONLY
   workflow_dispatch:
     inputs:
       mode:
@@ -36,7 +38,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     if: >-
-      (github.event_name == 'schedule' && (github.event.schedule == '15 23 * * *' || github.event.schedule == '15 11 * * *'))
+      (github.event_name == 'schedule' && (github.event.schedule == '0 16 * * *' || github.event.schedule == '30 18 * * *' || github.event.schedule == '30 23 * * *' || github.event.schedule == '0 2 * * *'))
       || (github.event_name == 'workflow_dispatch' && (inputs.mode == 'shorts' || inputs.mode == 'both'))
     env:
       MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'shorts' }}
@@ -46,22 +48,23 @@ jobs:
       PYTHONPATH: ${{ github.workspace }}/skills/mrbeast-cartoon/scripts
       LEMO_ANGLE: swiftshader
     steps:
-      - name: Print detected mode, schedule, dry_run and IST timestamp
+      - name: Print detected mode, schedule, dry_run and US/IST timestamps
         shell: bash
         run: |
           echo "event_name=${{ github.event_name }}"
           echo "schedule=${{ github.event.schedule }}"
           echo "mode=${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'SHORTS' }}"
           echo "dry_run=${DRY_RUN}"
+          echo "ny_now=$(TZ=America/New_York date '+%Y-%m-%d %H:%M:%S %Z (%z)')"
           echo "ist_now=$(TZ=Asia/Kolkata date '+%Y-%m-%d %H:%M:%S %Z (%z)')"
           echo "MODE=${MODE}"
-          if [ "${{ github.event_name }}" = "schedule" ] && [ "${{ github.event.schedule }}" = "0 7 * * *" ]; then
-            echo "::error::Long-form cron 0 7 * * * must NOT run Shorts job"
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "${{ github.event.schedule }}" = "0 21 * * *" ]; then
+            echo "::error::Long-form cron 0 21 * * * must NOT run Shorts job"
             exit 1
           fi
           if [ "${{ github.event_name }}" = "schedule" ]; then
             case "${{ github.event.schedule }}" in
-              "15 23 * * *"|"15 11 * * *") ;;
+              "0 16 * * *"|"30 18 * * *"|"30 23 * * *"|"0 2 * * *") ;;
               *) echo "::error::Unexpected schedule for Shorts: ${{ github.event.schedule }}"; exit 1 ;;
             esac
           fi
@@ -159,7 +162,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           set -euo pipefail
-          echo "MODE=SHORTS | event=${{ github.event_name }} | schedule=${{ github.event.schedule }} | dry_run=${DRY_RUN} | ist=$(TZ=Asia/Kolkata date '+%Y-%m-%d %H:%M:%S %Z')"
+          echo "MODE=SHORTS | event=${{ github.event_name }} | schedule=${{ github.event.schedule }} | dry_run=${DRY_RUN} | ny=$(TZ=America/New_York date '+%Y-%m-%d %H:%M:%S %Z') | ist=$(TZ=Asia/Kolkata date '+%Y-%m-%d %H:%M:%S %Z')"
           # Real fresh research EVERY run with strict duplicate guard against
           # committed output/*history*.json (never offline/hardcoded fallback).
           if [ "${DRY_RUN}" = "true" ]; then
@@ -304,7 +307,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     if: >-
-      (github.event_name == 'schedule' && github.event.schedule == '0 7 * * *')
+      (github.event_name == 'schedule' && github.event.schedule == '0 21 * * *')
       || (github.event_name == 'workflow_dispatch' && (inputs.mode == 'longform' || inputs.mode == 'both'))
     env:
       MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'longform' }}
@@ -312,23 +315,24 @@ jobs:
       TZ: Asia/Kolkata
       DRY_RUN: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) && 'true' || 'false' }}
       PYTHONPATH: ${{ github.workspace }}/skills/mrbeast-cartoon/scripts
-      LEMO_ANGLE: swiftshader
       LONGFORM_RENDER_TIMEOUT_SEC: "2100"
+      LONGFORM_RENDER_WORKERS: "2"
     steps:
-      - name: Print detected mode, schedule, dry_run and IST timestamp
+      - name: Print detected mode, schedule, dry_run and US/IST timestamps
         shell: bash
         run: |
           echo "event_name=${{ github.event_name }}"
           echo "schedule=${{ github.event.schedule }}"
           echo "mode=${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'LONGFORM' }}"
           echo "dry_run=${DRY_RUN}"
+          echo "ny_now=$(TZ=America/New_York date '+%Y-%m-%d %H:%M:%S %Z (%z)')"
           echo "ist_now=$(TZ=Asia/Kolkata date '+%Y-%m-%d %H:%M:%S %Z (%z)')"
           echo "MODE=${MODE}"
-          if [ "${{ github.event_name }}" = "schedule" ] && [ "${{ github.event.schedule }}" != "0 7 * * *" ]; then
-            echo "::error::Only cron '0 7 * * *' may run the Long-form job"
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "${{ github.event.schedule }}" != "0 21 * * *" ]; then
+            echo "::error::Only cron '0 21 * * *' may run the Long-form job"
             exit 1
           fi
-          echo "Detected LONGFORM -> scripts/longform_cron.py (Shorts must not run on this schedule)"
+          echo "Detected LONGFORM -> scripts/longform_cron.py (native 1280x720@30fps FFmpeg motion, 8.5 min; Shorts must not run on this schedule)"
 
       - name: Checkout
         uses: actions/checkout@v6
@@ -341,36 +345,17 @@ jobs:
           python-version: "3.11"
           cache: "pip"
 
-      - name: Setup Node (for Remotion/lemo long-form renderer)
-        uses: actions/setup-node@v6
-        with:
-          node-version: "24"
-
-      - name: Install system deps (FFmpeg)
+      - name: Install system deps (FFmpeg + fonts)
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg fonts-dejavu-core fontconfig
           ffmpeg -version | head -n 1
-          node --version
+          python3 --version
 
       - name: Install Python deps
         run: |
           python -m pip install --upgrade pip
           pip install numpy scipy soundfile pillow edge-tts google-api-python-client google-auth-oauthlib google-auth-httplib2 google-genai Pillow
-
-      - name: Install Remotion deps (if present)
-        run: |
-          if [ -f skills/mrbeast-cartoon/remotion/package.json ]; then
-            cd skills/mrbeast-cartoon/remotion
-            npm ci || npm install
-          fi
-
-      - name: Install lemo-opuscar deps + Playwright Chromium
-        working-directory: skills/lemo-opuscar
-        run: |
-          set -euo pipefail
-          npm ci || npm install
-          npx playwright-core install chromium --with-deps
 
       - name: Restore YouTube auth from GitHub Secrets (never committed)
         if: env.DRY_RUN != 'true'
@@ -407,7 +392,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           set -euo pipefail
-          echo "MODE=LONGFORM | event=${{ github.event_name }} | schedule=${{ github.event.schedule }} | dry_run=${DRY_RUN} | ist=$(TZ=Asia/Kolkata date '+%Y-%m-%d %H:%M:%S %Z')"
+          echo "MODE=LONGFORM | event=${{ github.event_name }} | schedule=${{ github.event.schedule }} | dry_run=${DRY_RUN} | ny=$(TZ=America/New_York date '+%Y-%m-%d %H:%M:%S %Z') | ist=$(TZ=Asia/Kolkata date '+%Y-%m-%d %H:%M:%S %Z')"
           # Real fresh research EVERY run with strict duplicate guard against
           # committed output/*history*.json (never offline/hardcoded fallback).
           if [ "${DRY_RUN}" = "true" ]; then
@@ -416,14 +401,14 @@ jobs:
             python3 scripts/fresh_topic.py --kind longform
           fi
           if [ ! -s output/scenes.json ]; then
-            echo "output/scenes.json missing — generating fresh scene plan (script-only)..."
-            python3 scripts/generate_mrbeast_mission.py --script-only --minutes 5
+            echo "output/scenes.json missing — generating fresh 8.5-min scene plan (script-only)..."
+            python3 scripts/generate_mrbeast_mission.py --script-only --minutes 8.5
           fi
           if [ "${DRY_RUN}" = "true" ]; then
-            python3 scripts/longform_cron.py --dry-run --minutes 5
+            python3 scripts/longform_cron.py --dry-run --minutes 8.5
             echo "- History commit: skipped (dry_run=true, no history mutation)" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
           else
-            python3 scripts/longform_cron.py --minutes 5 --min-free-mb 1500
+            python3 scripts/longform_cron.py --minutes 8.5 --min-free-mb 1500
           fi
 
       - name: Commit updated story history (prevents repeats)

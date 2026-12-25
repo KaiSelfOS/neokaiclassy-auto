@@ -406,8 +406,9 @@ def upload_youtube_api(clip: Path, meta: dict, visibility: str, creds=None) -> d
             "title": meta["title"][:100],
             "description": meta.get("description", "")[:5000],
             "tags": meta.get("tags", [])[:15],
-            "categoryId": str(meta.get("category_id") or "24"),
-            "defaultLanguage": meta.get("language") or "en",
+            "categoryId": "24",
+            "defaultLanguage": "en-US",
+            "defaultAudioLanguage": "en-US",
         },
         "status": {
             "privacyStatus": visibility,

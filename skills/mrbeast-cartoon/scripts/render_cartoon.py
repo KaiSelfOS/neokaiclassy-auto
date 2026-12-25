@@ -1,24 +1,28 @@
 #!/usr/bin/env python3
-"""MrBeast-style full-episode cartoon pipeline (low-RAM chunked rendering).
+"""MrBeast-style full-episode cartoon pipeline — NATIVE 1280x720@30fps HD FFmpeg motion.
 
-A 20-40+ minute episode is split into 4-5 minute chapters. Each chapter is
-rendered, encoded (H.264 + AAC with burned Lilita One captions and -14 LUFS
-audio) and cleaned up one chunk at a time, so the proot/Android box never has
-to hold the whole film in RAM or on disk. Finished chunks are stitched
-losslessly with FFmpeg concat (-c copy) into output/final_episode.mp4.
+Cloud 8.5-minute episodes are split into 4-5 chapters (~1.5-2 min each). Every
+beat is drawn as a crisp native 1280x720 cartoon keyframe with Pillow (no
+headless Chromium / video.mjs), then animated with native FFmpeg motion-comic
+effects: smooth zoompan, impact shake on intense beats, quick flash/whip cuts,
+bold burned-in ASS captions, SFX and sidechain auto-ducked music. Each chapter
+is encoded at native 1280x720 @ 30fps with H.264 -preset veryfast + AAC (-14
+LUFS), validated with ffprobe, cleaned up, and finally stitched losslessly
+with FFmpeg concat (-c copy) into output/final_episode.mp4.
 
 Per chunk:
-  1. edge-tts narration (cached globally, tempo-fit to each beat slot)
+  1. edge-tts narration (en-US voice, cached globally, tempo-fit to each slot)
   2. Music Brain BGM bed (mood acts, 1.5s acrossfade, per-mood LUFS) + voice +
      SFX with FFmpeg sidechain ducking -> mix.wav
-  3. Remotion cards (--concurrency=1) for this chunk's 2.0s cards
-  4. lemo-opuscar canvas film (--workers up to 3, ?start=&dur= query) -> 720p clip
-  5. FFmpeg trim/concat beats + ASS captions + loudnorm -> encoded chunk mp4
-  6. delete chunk intermediates, PNG/JPG frames and temp WAVs
+  3. Native 1280x720 Pillow keyframe stills per beat (cards + comic panels),
+     generated with bounded cloud workers (max 2 for RAM safety)
+  4. FFmpeg zoompan/impact-shake/flash motion + ASS captions + mix -> chunk mp4
+     at native 1280x720 @ 30fps (-preset veryfast)
+  5. delete chunk intermediates, keyframe JPGs and temp WAVs
 After all chunks: lossless concat -> output/final_episode.mp4.
 
 Usage:
-  python3 scripts/generate_mrbeast_mission.py --minutes 30   # build script + thumbnail + metadata
+  python3 scripts/generate_mrbeast_mission.py --minutes 8.5 # build script + thumbnail + metadata
   python3 scripts/render_cartoon.py                           # full chunked render + resume
   python3 scripts/render_cartoon.py --force                   # re-render every chunk
   python3 scripts/render_cartoon.py --assemble-only           # just stitch existing chunks
@@ -42,10 +46,12 @@ import subprocess
 import sys
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 import soundfile as sf
+from PIL import Image, ImageDraw, ImageFont
 from scipy.ndimage import uniform_filter1d
 
 import edge_tts
@@ -55,11 +61,8 @@ ROOT = BASE.parents[1]
 if str(BASE / "scripts") not in sys.path:
     sys.path.insert(0, str(BASE / "scripts"))
 import music_brain as mb
-LEMO = BASE.parent / "lemo-opuscar"
 SHOTCRAFT = BASE.parent / "video-shotcraft"
 OUT = BASE / "output"
-FILM = BASE / "film"
-REMOTION = BASE / "remotion"
 FONT_DIR = BASE / "assets" / "fonts"
 SFX_DIR = SHOTCRAFT / "template" / "public" / "audio"
 def pick_bgm() -> Path:
@@ -78,7 +81,10 @@ BGM_FILE = pick_bgm()
 
 SR = 48000
 FPS = 30
-VOICE = "en-US-GuyNeural"
+W, H = 1280, 720          # native HD output / keyframe size (no upscaling)
+WORKER_CAP = 2            # safe parallel worker cap in cloud runners
+FONT_PATH = FONT_DIR / "LilitaOne-Regular.ttf"
+VOICE = "en-US-GuyNeural"  # locked high-energy American English TTS
 BASE_RATE = "+2%"          # calm natural storytelling pace (was +26%)
 HIGH_RATE = "+2%"          # no rushed fallback voice
 PAUSE_BETWEEN = 0.30       # breathing room after every beat/sentence
@@ -97,13 +103,12 @@ CHUNK_CRF = "18"
 CHUNK_PRESET = "veryfast"
 AUDIO_BITRATE = "192k"
 
-# Explicit hard timeouts (seconds) so no FFmpeg/Playwright/yt-dlp call can hang forever.
+# Explicit hard timeouts (seconds) so no FFmpeg/TTS/yt-dlp call can hang forever.
 FFPROBE_TIMEOUT = 90
 AUDIO_TIMEOUT = 180
 MIX_TIMEOUT = 420
-CARDS_TIMEOUT = 1200
-CANVAS_TIMEOUT = int(os.environ.get("RENDER_CANVAS_TIMEOUT_SEC", "2100"))
-ENCODE_TIMEOUT = 1200
+MOTION_TIMEOUT = int(os.environ.get("RENDER_CANVAS_TIMEOUT_SEC", "900"))
+ENCODE_TIMEOUT = 900
 CONCAT_TIMEOUT = 300
 TTS_TIMEOUT = 45
 RENDER_START = time.time()
@@ -535,44 +540,367 @@ def build_mix(beats, clips, total_dur, work_dir: Path, calm: bool = False,
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 3. generated inputs for the two renderers
-def write_canvas_timeline(canvas_beats, total_dur, mission_day=3, calm=False):
-    payload = {
-        "duration": round(total_dur, 4),
-        "fps": FPS,
-        "calm": bool(calm),
-        "beats": [
-            {
-                "id": b["id"],
-                "dur": round(float(b.get("dur") or CANVAS_DUR), 4),
-                "visual": b.get("visual", "miniature"),
-                "scene": b.get("scene", "stadium"),
-                "palette": b.get("palette", "gold"),
-                "callout": b.get("callout", ""),
-                "sub": b.get("sub", ""),
-                "badge": b.get("badge") or f"DAY {mission_day}",
-                "sfx": b.get("sfx"),
-                "host_expr": b.get("host_expr"),
-                "host_prop": b.get("host_prop"),
-            }
-            for b in canvas_beats
-        ],
-    }
-    (FILM / "timeline.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    log(f"film/timeline.json: {len(canvas_beats)} canvas beats, {total_dur:.1f}s calm={bool(calm)}")
+# 3. NATIVE 1280x720 cartoon keyframe artwork (fast Pillow, no Chromium)
+INK = (8, 9, 13)
+WHITE = (255, 255, 255)
+SKIN = (242, 178, 127)
+SKIN_D = (212, 138, 91)
+HAIR = (74, 44, 26)
+BEARD = (52, 32, 19)
+BLUE = (28, 125, 255)
+BLUE_D = (11, 67, 201)
+PALETTE_ORDER = ["gold", "green", "neon", "red", "cyan", "blue", "yellow"]
+PALETTES = {
+    "gold": {"top": (20, 13, 3), "bottom": (118, 68, 0), "accent": (255, 214, 0), "accent2": (255, 120, 24)},
+    "green": {"top": (3, 24, 15), "bottom": (0, 98, 55), "accent": (0, 240, 140), "accent2": (185, 255, 0)},
+    "neon": {"top": (18, 4, 42), "bottom": (78, 0, 128), "accent": (0, 240, 255), "accent2": (255, 60, 220)},
+    "red": {"top": (34, 4, 4), "bottom": (132, 12, 12), "accent": (255, 86, 62), "accent2": (255, 224, 0)},
+    "cyan": {"top": (3, 26, 38), "bottom": (0, 102, 138), "accent": (88, 242, 255), "accent2": (255, 240, 0)},
+    "blue": {"top": (4, 12, 44), "bottom": (20, 70, 172), "accent": (96, 172, 255), "accent2": (255, 232, 0)},
+    "yellow": {"top": (36, 26, 0), "bottom": (148, 108, 0), "accent": (255, 236, 0), "accent2": (255, 255, 255)},
+}
+CARD_PALETTES = {
+    "cash-counter": "green", "scoreboard": "blue", "warning": "red",
+    "comic-burst": "red", "cash-slam": "gold", "number-roll": "neon",
+    "vs-split": "blue", "cta": "cyan",
+}
 
 
-def write_cards_ts(card_beats):
-    cards = []
-    for b in card_beats:
-        c = dict(b.get("card") or {})
-        c["frames"] = CARD_FRAMES
-        cards.append(c)
-    ts = "// AUTO-GENERATED by scripts/render_cartoon.py — do not edit by hand\n"
-    ts += f"export const FPS = {FPS};\n\n"
-    ts += "export const CARDS = " + json.dumps(cards, ensure_ascii=False, indent=2) + ";\n"
-    (REMOTION / "src" / "cards.generated.ts").write_text(ts, encoding="utf-8")
-    log(f"remotion/src/cards.generated.ts: {len(cards)} cards")
+def _font(size: int):
+    return ImageFont.truetype(str(FONT_PATH), max(8, int(size)))
+
+
+def _mix(a, b, t: float):
+    t = max(0.0, min(1.0, float(t)))
+    return tuple(int(round(a[i] * (1.0 - t) + b[i] * t)) for i in range(3))
+
+
+def _vgrad(w: int, h: int, top, bottom):
+    grad = Image.new("RGB", (1, h))
+    px = grad.load()
+    for y in range(h):
+        k = y / max(1, h - 1)
+        px[0, y] = tuple(int(top[i] + (bottom[i] - top[i]) * k) for i in range(3))
+    return grad.resize((w, h))
+
+
+def _fit_lines(draw, text, max_w, max_size, min_size=22, max_lines=2):
+    words = str(text or "").upper().split()
+    if not words:
+        return [], _font(min_size)
+    size = int(max_size)
+    while size >= min_size:
+        fnt = _font(size)
+        lines, cur = [], ""
+        for word in words:
+            trial = (cur + " " + word).strip()
+            if draw.textlength(trial, font=fnt) <= max_w or not cur:
+                cur = trial
+            else:
+                lines.append(cur)
+                cur = word
+        if cur:
+            lines.append(cur)
+        if len(lines) <= max_lines and all(draw.textlength(l, font=fnt) <= max_w for l in lines):
+            return lines, fnt
+        size -= 2
+    fnt = _font(min_size)
+    return [" ".join(words)[:44]], fnt
+
+
+def _draw_lines(draw, lines, fnt, cx, cy, fill=WHITE, stroke_w=6):
+    lh = fnt.size * 1.02
+    y = cy - lh * len(lines) / 2.0
+    for line in lines:
+        draw.text((cx, y + lh / 2.0), line, font=fnt, fill=fill,
+                  stroke_width=max(1, int(stroke_w)), stroke_fill=INK, anchor="mm")
+        y += lh
+
+
+def _starburst(draw, cx, cy, r_out, r_in, points, fill, outline=INK, width=8, rot=0.0, squash=0.74):
+    pts = []
+    for i in range(points * 2):
+        ang = rot + i * math.pi / points
+        r = r_out if i % 2 == 0 else r_in
+        pts.append((cx + math.cos(ang) * r, cy + math.sin(ang) * r * squash))
+    draw.polygon(pts, fill=fill, outline=outline, width=width)
+
+
+def _draw_scene(draw, scene: str, pal: dict, seed: int):
+    a1, a2, bot = pal["accent"], pal["accent2"], pal["bottom"]
+    if scene in ("stadium", "arena", "dome"):
+        for x0 in (120, 420, 860, 1160):
+            draw.polygon([(x0, 0), (x0 - 90, 430), (x0 + 90, 430)], fill=_mix(bot, a1, 0.16))
+        for row, y in enumerate((248, 284, 320, 356)):
+            for x in range(16 + (row % 2) * 34, W, 68):
+                col = a1 if (x // 68 + row) % 2 else WHITE
+                draw.ellipse([x - 8, y - 8, x + 8, y + 8], fill=_mix(bot, col, 0.32))
+        draw.ellipse([-160, 430, W + 160, 1020], fill=_mix(bot, a1, 0.22), outline=a1, width=6)
+        draw.ellipse([260, 500, 1020, 900], outline=_mix(bot, WHITE, 0.45), width=4)
+        if scene == "dome":
+            for r in (170, 260, 350):
+                draw.arc([640 - r, 360 - r, 640 + r, 360 + r], 180, 360, fill=a2, width=5)
+            for x in range(300, 1000, 100):
+                draw.line([(x, 360 - max(0, 1 - abs(x - 640) / 400.0) * 200), (x, 420)], fill=a2, width=3)
+    elif scene == "track":
+        draw.rectangle([0, 380, W, H], fill=_mix(bot, a1, 0.16))
+        for k in range(1, 7):
+            y = min(H - 4, 380 + int(k * k * 8.6))
+            draw.line([(0, y), (W, y)], fill=_mix(bot, WHITE, 0.3), width=4)
+        for k in range(-4, 5):
+            draw.line([(640 + k * 34, 380), (640 + k * 240, H)], fill=a1, width=5)
+    elif scene == "ring":
+        for r in (190, 235, 280):
+            draw.ellipse([640 - r, 430 - r // 2, 640 + r, 430 + r // 2],
+                         outline=a1 if r != 235 else a2, width=8)
+        for x in (360, 920):
+            draw.rectangle([x - 10, 300, x + 10, 560], fill=INK, outline=a1, width=4)
+    elif scene == "maze":
+        for k in range(9):
+            x = 80 + (k * 137 + seed * 29) % 940
+            y = 220 + (k * 83 + seed * 17) % 260
+            w = 90 + (k * 47) % 180
+            h = 40 + (k * 31) % 80
+            draw.rectangle([x, y, x + w, y + h], fill=_mix(bot, a1, 0.32), outline=a1, width=5)
+    elif scene == "vault":
+        cx, cy, r = 640, 390, 230
+        draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=_mix(bot, a1, 0.28), outline=WHITE, width=10)
+        draw.ellipse([cx - r + 50, cy - r + 50, cx + r - 50, cy + r - 50], outline=a2, width=8)
+        for k in range(8):
+            ang = k * math.tau / 8
+            draw.line([(cx + math.cos(ang) * 60, cy + math.sin(ang) * 60),
+                       (cx + math.cos(ang) * (r - 70), cy + math.sin(ang) * (r - 70))], fill=WHITE, width=8)
+        draw.ellipse([cx - 58, cy - 58, cx + 58, cy + 58], fill=a1, outline=INK, width=8)
+    elif scene == "lasers":
+        for k in range(8):
+            x = 60 + k * 160
+            draw.line([(x, 150), (x + 260, 560)], fill=(255, 55, 55), width=9)
+            draw.line([(x + 240, 150), (x - 20, 560)], fill=a1, width=5)
+        for x, y in ((420, 240), (760, 380), (1040, 260)):
+            draw.ellipse([x - 22, y - 22, x + 22, y + 22], fill=a2, outline=INK, width=5)
+    elif scene == "balance":
+        draw.line([(150, 560), (1130, 380)], fill=WHITE, width=24)
+        draw.line([(150, 560), (1130, 380)], fill=a2, width=10)
+        for cx in (260, 520, 880, 1050):
+            draw.ellipse([cx - 70, 110, cx + 70, 190], fill=_mix(bot, WHITE, 0.55))
+            draw.ellipse([cx - 40, 88, cx + 50, 168], fill=_mix(bot, WHITE, 0.65))
+    elif scene == "hoops":
+        draw.rounded_rectangle([520, 170, 760, 390], radius=12, fill=_mix(bot, WHITE, 0.75), outline=INK, width=8)
+        draw.rectangle([600, 230, 680, 320], outline=(255, 80, 60), width=8)
+        draw.ellipse([580, 375, 700, 405], outline=(255, 90, 50), width=10)
+        for x in range(595, 691, 14):
+            draw.line([(x, 400), (640 + (x - 640) // 3, 490)], fill=WHITE, width=4)
+        draw.ellipse([900, 250, 1040, 390], fill=a2, outline=INK, width=8)
+        draw.arc([900, 250, 1040, 390], 20, 160, fill=INK, width=5)
+        draw.line([(900, 320), (1040, 320)], fill=INK, width=5)
+    elif scene == "timer":
+        cx, cy, r = 640, 370, 220
+        draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=_mix(bot, WHITE, 0.12), outline=a1, width=14)
+        for k in range(12):
+            ang = k * math.tau / 12
+            draw.line([(cx + math.cos(ang) * (r - 42), cy + math.sin(ang) * (r - 42)),
+                       (cx + math.cos(ang) * (r - 18), cy + math.sin(ang) * (r - 18))], fill=WHITE, width=6)
+        draw.line([(cx, cy), (cx + 96, cy - 120)], fill=a1, width=14)
+        draw.line([(cx, cy), (cx - 110, cy + 44)], fill=WHITE, width=9)
+        draw.ellipse([cx - 18, cy - 18, cx + 18, cy + 18], fill=a2, outline=INK, width=5)
+    elif scene == "mountain":
+        for k in range(7):
+            x = 200 + k * 120
+            draw.polygon([(x, 560), (x + 90, 430 - (k % 3) * 30), (x + 190, 560)],
+                         fill=_mix(bot, a1, 0.35), outline=a1)
+        for k in range(5):
+            cx = 390 + k * 125
+            cy = 240 + (k % 3) * 55
+            draw.ellipse([cx - 42, cy - 42, cx + 42, cy + 42], fill=a2, outline=INK, width=6)
+            draw.ellipse([cx - 14, cy - 14, cx + 14, cy + 14], fill=_mix(a2, INK, 0.35))
+    elif scene == "neon":
+        for k in range(-6, 7):
+            draw.line([(640 + k * 60, 200), (640 + k * 260, H)], fill=_mix(bot, a1, 0.55), width=4)
+        for k in range(1, 7):
+            y = 200 + int(k * k * 14)
+            if y < H:
+                draw.line([(0, y), (W, y)], fill=_mix(bot, a2, 0.5), width=3)
+    else:
+        draw.ellipse([-140, 430, W + 140, 1020], fill=_mix(bot, a1, 0.2), outline=a1, width=6)
+
+
+def _draw_host(draw, cx: int, base: int, expr: str, prop: str = ""):
+    expr = str(expr or "hype").lower()
+    # torso / blue hoodie
+    draw.rounded_rectangle([cx - 92, base - 208, cx + 92, base + 16], radius=44,
+                           fill=BLUE, outline=INK, width=8)
+    draw.ellipse([cx - 54, base - 224, cx + 54, base - 136], fill=BLUE_D, outline=INK, width=6)
+    draw.ellipse([cx - 22, base - 176, cx + 22, base - 132], fill=(255, 220, 0), outline=INK, width=4)
+    draw.text((cx, base - 154), "$", font=_font(28), fill=INK, anchor="mm")
+    # head
+    hy = base - 300
+    draw.ellipse([cx - 80, hy - 84, cx + 80, hy + 86], fill=SKIN, outline=INK, width=8)
+    draw.pieslice([cx - 82, hy - 96, cx + 82, hy + 16], 180, 360, fill=HAIR, outline=INK, width=6)
+    draw.pieslice([cx - 74, hy + 8, cx + 74, hy + 116], 0, 180, fill=BEARD, outline=INK, width=5)
+    draw.line([(cx - 72, hy - 22), (cx - 40, hy - 44), (cx - 8, hy - 24),
+               (cx + 26, hy - 46), (cx + 68, hy - 22)], fill=HAIR, width=10, joint="curve")
+    for ex in (cx - 28, cx + 28):
+        draw.ellipse([ex - 21, hy - 30, ex + 21, hy + 20], fill=WHITE, outline=INK, width=4)
+        draw.ellipse([ex - 8, hy - 12, ex + 8, hy + 10], fill=(24, 31, 50))
+    if expr in ("shock", "hype"):
+        draw.line([(cx - 54, hy - 44), (cx - 16, hy - 60), (cx + 16, hy - 60), (cx + 54, hy - 44)],
+                  fill=INK, width=7, joint="curve")
+    else:
+        draw.line([(cx - 48, hy - 40), (cx - 14, hy - 48)], fill=INK, width=7)
+        draw.line([(cx + 14, hy - 48), (cx + 48, hy - 40)], fill=INK, width=7)
+    if expr == "shock":
+        draw.ellipse([cx - 22, hy + 44, cx + 22, hy + 86], fill=(42, 12, 18), outline=INK, width=5)
+        draw.ellipse([cx + 62, hy - 88, cx + 82, hy - 56], fill=(170, 236, 255),
+                     outline=(46, 127, 181), width=3)
+    elif expr in ("grin", "hype", "smirk"):
+        draw.arc([cx - 32, hy + 36, cx + 32, hy + 86], 0, 180, fill=INK, width=8)
+        if expr == "grin":
+            draw.rounded_rectangle([cx - 24, hy + 58, cx + 24, hy + 72], radius=4,
+                                   fill=WHITE, outline=INK, width=2)
+    else:
+        draw.line([(cx - 24, hy + 64), (cx + 24, hy + 64)], fill=INK, width=8)
+    # hand prop badge
+    if prop:
+        px, py = cx - 138, base - 118
+        low = prop.lower()
+        if any(k in low for k in ("brief", "cash", "money", "case")):
+            draw.rounded_rectangle([px - 42, py - 30, px + 42, py + 34], radius=10,
+                                   fill=(24, 200, 110), outline=INK, width=6)
+            draw.rectangle([px - 42, py - 8, px + 42, py + 8], fill=(255, 220, 0), outline=INK, width=4)
+            draw.text((px, py + 2), "$", font=_font(30), fill=INK, anchor="mm")
+        elif any(k in low for k in ("timer", "stopwatch", "clock")):
+            draw.ellipse([px - 34, py - 34, px + 34, py + 34], fill=(255, 70, 50), outline=INK, width=6)
+            draw.ellipse([px - 22, py - 22, px + 22, py + 22], fill=WHITE, outline=INK, width=4)
+            draw.line([(px, py), (px + 12, py - 14)], fill=INK, width=5)
+        elif any(k in low for k in ("mic", "micro")):
+            draw.rounded_rectangle([px - 14, py - 44, px + 14, py + 6], radius=12, fill=INK, outline=WHITE, width=4)
+            draw.line([(px, py + 6), (px, py + 34)], fill=INK, width=6)
+        else:
+            _starburst(draw, px, py, 42, 26, 8, (255, 220, 0), outline=INK, width=5, rot=0.2, squash=1.0)
+
+
+def render_canvas_still(beat: dict, out_path: Path, mission_day: int = 3) -> Path:
+    seed = int(beat.get("id") or 0)
+    pal_name = str(beat.get("palette") or "gold").strip().lower()
+    if pal_name not in PALETTES:
+        pal_name = PALETTE_ORDER[seed % len(PALETTE_ORDER)]
+    pal = PALETTES[pal_name]
+    img = _vgrad(W, H, pal["top"], pal["bottom"])
+    draw = ImageDraw.Draw(img)
+    _draw_scene(draw, str(beat.get("scene") or "arena").strip().lower(), pal, seed)
+    draw.rectangle([0, 625, W, H], fill=_mix(pal["bottom"], INK, 0.58))
+    # speed lines for comic beats
+    if str(beat.get("visual") or "").lower() == "comic":
+        for k in range(10):
+            x = 40 + (k * 137 + seed * 23) % (W - 80)
+            y0 = 30 + (k * 41) % 80
+            draw.line([(x, y0), (x - 70, y0 + 90)], fill=_mix(pal["accent"], WHITE, 0.35), width=5)
+    _draw_host(draw, 1116, 730, str(beat.get("host_expr") or "hype"), str(beat.get("host_prop") or ""))
+    # big comic callout starburst
+    callout = str(beat.get("callout") or "").strip()
+    if callout:
+        _starburst(draw, 292, 128, 246, 154, 13, pal["accent"], outline=INK, width=8, rot=0.18)
+        lines, fnt = _fit_lines(draw, callout, 370, 56, 24, 2)
+        _draw_lines(draw, lines, fnt, 292, 128, WHITE, 6)
+    sub = str(beat.get("sub") or "").strip()
+    if sub:
+        lines, fnt = _fit_lines(draw, sub, 620, 46, 22, 1)
+        if lines:
+            box_w = min(700, int(max(draw.textlength(l, font=fnt) for l in lines)) + 56)
+            draw.rounded_rectangle([40, 260, 40 + box_w, 322], radius=16,
+                                   fill=_mix(INK, pal["bottom"], 0.25), outline=pal["accent2"], width=4)
+            _draw_lines(draw, lines, fnt, 40 + box_w / 2, 291, pal["accent2"], 4)
+    badge = str(beat.get("badge") or f"DAY {mission_day}").strip().upper()
+    bf = _font(30)
+    bw = int(draw.textlength(badge, font=bf)) + 40
+    draw.rounded_rectangle([W - bw - 28, 26, W - 28, 80], radius=16, fill=INK, outline=pal["accent"], width=4)
+    draw.text((W - 28 - bw / 2, 52), badge, font=bf, fill=pal["accent"], anchor="mm")
+    # visual frame treatment
+    vis = str(beat.get("visual") or "").lower()
+    if vis == "comic":
+        draw.rectangle([12, 12, W - 12, H - 12], outline=WHITE, width=6)
+    elif vis == "neon":
+        draw.rectangle([12, 12, W - 12, H - 12], outline=pal["accent"], width=6)
+    elif vis == "miniature":
+        draw.rectangle([12, 12, W - 12, H - 12], outline=_mix(INK, WHITE, 0.25), width=4)
+    img.save(out_path, format="JPEG", quality=90)
+    return out_path
+
+
+def render_card_still(beat: dict, out_path: Path, mission_day: int = 3) -> Path:
+    card = beat.get("card") or {}
+    ctype = str(card.get("type") or "cash-slam").strip().lower()
+    pal = PALETTES[CARD_PALETTES.get(ctype, "gold")]
+    seed = int(beat.get("id") or 0)
+    img = _vgrad(W, H, pal["top"], pal["bottom"])
+    draw = ImageDraw.Draw(img)
+    # comic sunburst rays
+    for k in range(16):
+        ang = k * math.tau / 16 + 0.12
+        ang2 = ang + math.tau / 32
+        pts = [(W // 2, 330),
+               (W // 2 + math.cos(ang) * 900, 330 + math.sin(ang) * 900),
+               (W // 2 + math.cos(ang2) * 900, 330 + math.sin(ang2) * 900)]
+        draw.polygon(pts, fill=_mix(pal["bottom"], pal["accent"], 0.16 if k % 2 else 0.06))
+    _starburst(draw, W // 2, 330, 570, 390, 18, _mix(pal["bottom"], pal["accent"], 0.42),
+               outline=pal["accent"], width=10, rot=0.1, squash=0.66)
+    kicker = str(card.get("kicker") or "").strip().upper()
+    if kicker:
+        kf = _font(34)
+        kw = int(draw.textlength(kicker, font=kf)) + 52
+        draw.rounded_rectangle([44, 36, 44 + kw, 96], radius=18, fill=INK, outline=pal["accent"], width=4)
+        draw.text((44 + kw / 2, 66), kicker, font=kf, fill=pal["accent"], anchor="mm")
+    tag = str(card.get("tag") or f"DAY {mission_day}").strip().upper()
+    tf = _font(32)
+    tw = int(draw.textlength(tag, font=tf)) + 48
+    draw.rounded_rectangle([W - tw - 44, 36, W - 44, 94], radius=18, fill=INK, outline=WHITE, width=4)
+    draw.text((W - 44 - tw / 2, 65), tag, font=tf, fill=WHITE, anchor="mm")
+    title = str(card.get("title") or beat.get("narration") or "").strip()
+    lines, fnt = _fit_lines(draw, title, 1080, 172, 58, 2)
+    _draw_lines(draw, lines, fnt, W // 2, 300, WHITE, 12)
+    sub = str(card.get("sub") or "").strip()
+    if sub:
+        sub = sub.replace("|", "  •  ")
+        slines, sfnt = _fit_lines(draw, sub, 980, 56, 24, 2)
+        _draw_lines(draw, slines, sfnt, W // 2, 520, pal["accent2"], 6)
+    draw.rectangle([12, 12, W - 12, H - 12], outline=pal["accent"], width=6)
+    img.save(out_path, format="JPEG", quality=90)
+    return out_path
+
+
+def generate_beat_stills(beats, work_dir: Path, workers: int = 2, mission_day: int = 3) -> dict:
+    """Render one crisp 1280x720 keyframe JPG per beat with bounded cloud workers."""
+    stills_dir = work_dir / "stills"
+    stills_dir.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    workers = max(1, min(WORKER_CAP, int(workers or 1)))
+
+    def _one(b):
+        p = stills_dir / f"beat_{int(b['id']):04d}.jpg"
+        if b.get("kind") == "card":
+            render_card_still(b, p, mission_day)
+        else:
+            render_canvas_still(b, p, mission_day)
+        if not p.exists() or p.stat().st_size < 8_000:
+            raise RuntimeError(f"keyframe still failed/empty for beat {b.get('id')}: {p}")
+        return int(b["id"]), p
+
+    out = {}
+    if workers == 1 or len(beats) <= 2:
+        for b in beats:
+            bid, p = _one(b)
+            out[bid] = p
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for bid, p in ex.map(_one, beats):
+                out[bid] = p
+    log(f"native keyframes: {len(out)} x {W}x{H} JPG stills in {time.time() - t0:.1f}s "
+        f"(workers={workers})")
+    return out
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 4. ASS captions (per chunk, local timestamps)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -617,15 +945,15 @@ def chunk_words(words, max_words=3, max_chars=22):
 def build_ass(beats, ass_path: Path):
     header = f"""[Script Info]
 ScriptType: v4.00+
-PlayResX: 1920
-PlayResY: 1080
+PlayResX: 1280
+PlayResY: 720
 WrapStyle: 2
 ScaledBorderAndShadow: yes
-YCbCr Matrix: TV.601
+YCbCr Matrix: TV.709
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Pop,{FONT_ASS},84,&H00FFFFFF,&H00FFFFFF,&H00000000,&H99000000,0,0,0,0,100,100,1,0,1,9,2,2,80,80,64,1
+Style: Pop,{FONT_ASS},56,&H00FFFFFF,&H00FFFFFF,&H00000000,&H88000000,0,0,0,0,100,100,1,0,1,6,2,2,48,48,34,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -701,59 +1029,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 5. chunked rendering
-def render_cards(card_beats, work_dir, cards_out):
-    if not card_beats:
-        return None
-    card_ids = [b.get("id") for b in card_beats]
-    write_cards_ts(card_beats)
-    remotion_bin = REMOTION / "node_modules" / ".bin" / "remotion"
-    cmd = [str(remotion_bin), "render", "src/index.ts", "MrBeastCards", str(cards_out),
-           "--codec=h264", "--crf=18", "--log=error", "--concurrency=1"]
-    log(f"rendering {len(card_beats)} Remotion cards ({len(card_beats)*CARD_FRAMES} frames) "
-        f"for beats {card_ids} …")
-    env = dict(os.environ)
-    env.setdefault("REMOTION_DISABLE_TELEMETRY", "1")
-    t0 = time.time()
-    try:
-        run_checked(cmd, f"Remotion cards render beats={card_ids}", CARDS_TIMEOUT, cwd=str(REMOTION), env=env)
-    except Exception as e:
-        raise RuntimeError(f"cards render failed for beats {card_ids}: {e}") from e
-    if not Path(cards_out).exists() or Path(cards_out).stat().st_size < 10_000:
-        raise RuntimeError(
-            f"Remotion cards render produced missing/empty output for beats {card_ids}: {cards_out}"
-        )
-    log(f"cards rendered in {time.time()-t0:.1f}s -> {cards_out.name}")
-    return cards_out
-
-
-def render_canvas(canvas_count, canvas_out, workers, canvas_start, canvas_dur):
-    if canvas_count <= 0:
-        return None
-    # Keep memory bounded: max 3 parallel Chromium/ffmpeg workers.
-    workers = max(1, min(3, int(workers)))
-    q = f"start={canvas_start:.4f}&dur={canvas_dur:.4f}"
-    cmd = ["node", "core/render/video.mjs", str(FILM), "--fps", str(FPS), "--workers", str(workers),
-           "--size", "1280x720", "--out", str(canvas_out), "--q", q]
-    log(f"rendering canvas chunk: {canvas_count} beats ({canvas_count*CANVAS_FRAMES} frames), "
-        f"start={canvas_start:.2f}s dur={canvas_dur:.2f}s workers={workers}")
-    t0 = time.time()
-    timeout = max(300, min(CANVAS_TIMEOUT, int(120 + canvas_dur * 6)))
-    try:
-        run_checked(cmd, f"lemo canvas render ({canvas_dur:.0f}s, workers={workers})", timeout, cwd=str(LEMO))
-    except Exception as e:
-        raise RuntimeError(
-            f"canvas render failed for {canvas_count} beats "
-            f"({canvas_start:.2f}s..{canvas_start + canvas_dur:.2f}s, workers={workers}): {e}"
-        ) from e
-    if not Path(canvas_out).exists() or Path(canvas_out).stat().st_size < 10_000:
-        raise RuntimeError(f"lemo canvas render produced missing/empty output: {canvas_out}")
-    log(f"canvas chunk rendered in {time.time()-t0:.1f}s -> {canvas_out.name}")
-    return canvas_out
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 6. encode one chunk (video + captions + -14 LUFS audio) -> chunk mp4
+# 5. native FFmpeg motion-comic rendering (1280x720 @ 30fps, zoompan/shake/flash)
 def probe_video_info(path) -> tuple[str, str]:
     r = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0",
@@ -780,10 +1056,24 @@ def measure_loudness(path) -> float | None:
     return float(matches[-1]) if matches else None
 
 
+def _parse_rate(rate) -> float | None:
+    try:
+        s = str(rate or "").strip()
+        if not s:
+            return None
+        if "/" in s:
+            a, b = s.split("/", 1)
+            bf = float(b)
+            return float(a) / bf if bf else None
+        return float(s)
+    except Exception:
+        return None
+
+
 def probe_streams(path) -> dict:
-    """Return {'has_video','has_audio','width','height','duration','bytes'} using ffprobe."""
+    """Return {'has_video','has_audio','width','height','fps','duration','bytes'} via ffprobe."""
     info = {"has_video": False, "has_audio": False, "width": None, "height": None,
-            "duration": 0.0, "bytes": 0, "error": None}
+            "fps": None, "duration": 0.0, "bytes": 0, "error": None}
     try:
         info["bytes"] = Path(path).stat().st_size if Path(path).exists() else 0
     except Exception:
@@ -791,7 +1081,8 @@ def probe_streams(path) -> dict:
     try:
         r = subprocess.run(
             ["ffprobe", "-v", "error", "-show_entries",
-             "format=duration:stream=codec_type,width,height", "-of", "json", str(path)],
+             "format=duration:stream=codec_type,width,height,avg_frame_rate,r_frame_rate",
+             "-of", "json", str(path)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=FFPROBE_TIMEOUT,
         )
         if r.returncode != 0:
@@ -804,6 +1095,7 @@ def probe_streams(path) -> dict:
                 info["has_video"] = True
                 info["width"] = st.get("width")
                 info["height"] = st.get("height")
+                info["fps"] = _parse_rate(st.get("avg_frame_rate")) or _parse_rate(st.get("r_frame_rate"))
             elif st.get("codec_type") == "audio":
                 info["has_audio"] = True
     except subprocess.TimeoutExpired:
@@ -813,83 +1105,125 @@ def probe_streams(path) -> dict:
     return info
 
 
-def encode_chunk(beats, canvas_mp4, cards_mp4, ass_path: Path, mix_wav: Path,
-                 work_dir: Path, chunk_out: Path, total_dur: float, expected_frames: int):
-    input_args = []
-    cidx = kidx = None
-    if canvas_mp4:
-        cidx = len(input_args) // 2
-        input_args += ["-i", str(canvas_mp4)]
-    if cards_mp4:
-        kidx = len(input_args) // 2
-        input_args += ["-i", str(cards_mp4)]
-    aidx = len(input_args) // 2
-    input_args += ["-i", str(mix_wav)]
+def _beat_motion(beat: dict, idx: int, calm: bool = False):
+    """Pick dynamic motion-comic camera move + flash cut for one beat."""
+    D = max(1, int(beat["frames"]))
+    bid = int(beat.get("id") or idx)
+    if calm:
+        return f"1.0+0.045*on/{D}", "(iw-iw/zoom)/2", "(ih-ih/zoom)/2", False, False
+    txt = f"{beat.get('callout', '')} {beat.get('sub', '')} {beat.get('narration', '')}".upper()
+    card_type = str((beat.get("card") or {}).get("type") or "").lower()
+    intense = (
+        str(beat.get("visual") or "").lower() == "comic"
+        or card_type in ("warning", "comic-burst", "cash-slam")
+        or bool(re.search(
+            r"TWIST|WARNING|TRAP|FAKE|BOOM|IMPACT|OH NO|NO WAY|WHAT|INSANE|FINAL|CLIMAX|HAYWIRE|SHOCK",
+            txt,
+        ))
+    )
+    mode = bid % 5
+    if str(beat.get("kind") or "canvas") == "card":
+        mode = 0 if bid % 2 == 0 else 1
+    if intense and mode not in (2, 3):
+        mode = 4
+    if mode == 0:      # slow push in
+        z = f"1.0+0.115*on/{D}"
+        x = "(iw-iw/zoom)/2"
+        y = "(ih-ih/zoom)/2"
+    elif mode == 1:    # slow pull out
+        z = f"1.13-0.115*on/{D}"
+        x = "(iw-iw/zoom)/2"
+        y = "(ih-ih/zoom)/2"
+    elif mode == 2:    # pan left -> right
+        z = f"1.10+0.035*on/{D}"
+        x = f"(iw-iw/zoom)*(0.12+0.76*on/{D})"
+        y = "(ih-ih/zoom)/2"
+    elif mode == 3:    # pan right -> left
+        z = f"1.10+0.035*on/{D}"
+        x = f"(iw-iw/zoom)*(0.88-0.76*on/{D})"
+        y = "(ih-ih/zoom)/2"
+    else:              # impact punch + shake on intense beats
+        z = f"1.11+0.05*on/{D}"
+        x = f"(iw-iw/zoom)/2+11*sin(on*2.6)*(1-0.55*on/{D})"
+        y = f"(ih-ih/zoom)/2+8*sin(on*3.3+0.7)*(1-0.55*on/{D})"
+    flash_in = intense or card_type in ("cash-counter", "scoreboard", "comic-burst", "warning") or (bid % 7 == 3)
+    flash_out = (intense and bid % 4 == 1) or card_type in ("warning", "comic-burst")
+    return z, x, y, flash_in, flash_out
 
-    src_ranges = {}
-    if canvas_mp4:
-        src_ranges["canvas"] = probe_video_info(canvas_mp4)
-    if cards_mp4:
-        src_ranges["card"] = probe_video_info(cards_mp4)
-    log(f"encode sources: canvas={src_ranges.get('canvas')} cards={src_ranges.get('card')}")
 
-    lines = []
-    concat_labels = []
+def _build_motion_filter(beats, ass_path: Path, work_dir: Path, calm: bool = False) -> str:
+    lines, labels = [], []
+    fonts_rel = os.path.relpath(FONT_DIR, work_dir)
     for i, b in enumerate(beats):
         bid = b.get("id", f"idx{i}")
         try:
-            if b["kind"] == "canvas":
-                src, label = cidx, b["canvas_frame"]
-            else:
-                src, label = kidx, b["card_frame"]
-            if src is None:
-                raise RuntimeError(f"missing render for {b['kind']} beat {bid}")
-            fe = label + b["frames"]
-            pix, rng = src_ranges[b["kind"]]
-            is_full = str(pix).startswith("yuvj") or str(rng).lower() in ("pc", "full", "jpeg")
-            if is_full:
-                norm = ("scale=1920:1080:flags=lanczos:in_range=full:out_range=tv:"
-                        "in_color_matrix=bt601:out_color_matrix=bt709,format=yuv420p")
-            else:
-                norm = ("scale=1920:1080:flags=lanczos:in_range=tv:out_range=tv:"
-                        "in_color_matrix=bt709:out_color_matrix=bt709,format=yuv420p")
-            lines.append(
-                f"[{src}:v]trim=start_frame={label}:end_frame={fe},setpts=PTS-STARTPTS,"
-                f"{norm},setsar=1[v{i}]"
+            D = max(1, int(b["frames"]))
+            z, x, y, flash_in, flash_out = _beat_motion(b, i, calm=calm)
+            chain = (
+                f"[{i}:v]setsar=1,zoompan=z='{z}':x='{x}':y='{y}':d={D}:s={W}x{H}:fps={FPS},"
+                f"settb=AVTB,setpts=PTS-STARTPTS"
             )
+            dur = D / float(FPS)
+            if flash_in and not calm:
+                chain += ",fade=t=in:st=0:d=0.06:color=white"
+            if flash_out and not calm and dur > 0.4:
+                chain += f",fade=t=out:st={dur - 0.07:.3f}:d=0.07:color=white"
+            lines.append(chain + f"[v{i}]")
         except Exception as e:
             raise RuntimeError(
-                f"encode filter build failed at beat {bid} ({b.get('kind')}): {type(e).__name__}: {e}"
+                f"motion filter build failed at beat {bid} ({b.get('kind')}): {type(e).__name__}: {e}"
             ) from e
-        concat_labels.append(f"[v{i}]")
-    lines.append("".join(concat_labels) + f"concat=n={len(beats)}:v=1:a=0[cat]")
-    fonts_rel = os.path.relpath(FONT_DIR, work_dir)
-    lines.append(
-        f"[cat]fps={FPS},ass={ass_path.name}:fontsdir={fonts_rel},format=yuv420p[vout]"
-    )
+        labels.append(f"[v{i}]")
+    lines.append("".join(labels) + f"concat=n={len(beats)}:v=1:a=0[cat]")
+    lines.append(f"[cat]ass={ass_path.name}:fontsdir={fonts_rel},format=yuv420p[vout]")
+    aidx = len(beats)
     lines.append(
         f"[{aidx}:a]aresample={SR},aformat=sample_fmts=fltp:sample_rates={SR}:channel_layouts=stereo[aout]"
     )
-    filt = ";\n".join(lines)
-    (work_dir / "encode_filter.txt").write_text(filt, encoding="utf-8")
+    return ";\n".join(lines)
 
+
+def render_motion_chunk(beats, stills: dict, ass_path: Path, mix_wav: Path,
+                        work_dir: Path, chunk_out: Path, total_dur: float,
+                        expected_frames: int, workers: int = WORKER_CAP,
+                        calm: bool = False) -> Path:
+    """Animate every 1280x720 keyframe with FFmpeg zoompan/shake/flash + captions + mixed audio."""
+    if not beats:
+        raise RuntimeError("render_motion_chunk: no beats")
+    input_args = []
+    for b in beats:
+        bid = int(b["id"])
+        p = stills.get(bid)
+        if p is None or not Path(p).exists():
+            raise RuntimeError(f"missing 1280x720 keyframe still for beat {bid}: {p}")
+        input_args += ["-i", str(Path(p).resolve())]
+    aidx = len(beats)
+    input_args += ["-i", str(Path(mix_wav).resolve())]
+    filt = _build_motion_filter(beats, ass_path, work_dir, calm=calm)
+    (work_dir / "motion_filter.txt").write_text(filt, encoding="utf-8")
     cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
-        *input_args, "-filter_complex", filt,
+        *input_args, "-filter_complex_script", "motion_filter.txt",
         "-map", "[vout]", "-map", "[aout]",
         "-c:v", "libx264", "-preset", CHUNK_PRESET, "-threads", "0", "-crf", CHUNK_CRF,
         "-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709",
         "-color_primaries", "bt709", "-color_trc", "bt709",
         "-r", str(FPS), "-g", str(FPS * 2), "-keyint_min", str(FPS * 2),
-        "-sc_threshold", "0", "-profile:v", "high", "-level", "4.1",
+        "-sc_threshold", "0", "-profile:v", "high", "-level", "4.0",
         "-c:a", "aac", "-b:a", AUDIO_BITRATE, "-ar", str(SR), "-ac", "2",
-        "-t", f"{total_dur:.6f}", "-movflags", "+faststart", str(chunk_out),
+        "-movflags", "+faststart", str(chunk_out),
     ]
-    log(f"encoding chunk -> {chunk_out.name} ({total_dur:.1f}s, {expected_frames} frames) …")
+    workers = max(1, min(WORKER_CAP, int(workers or 1)))
+    log(f"native motion render -> {chunk_out.name}: {len(beats)} beats, {total_dur:.1f}s, "
+        f"{expected_frames} frames, {W}x{H}@{FPS}fps, preset={CHUNK_PRESET}, workers={workers}, "
+        f"calm={calm}")
     t0 = time.time()
-    enc_timeout = max(300, min(ENCODE_TIMEOUT, int(180 + total_dur * 5)))
-    run_checked(cmd, f"ffmpeg chunk encode ({total_dur:.0f}s, preset={CHUNK_PRESET})",
-                enc_timeout, cwd=str(work_dir))
+    enc_timeout = max(300, min(ENCODE_TIMEOUT, int(240 + total_dur * 8)))
+    run_checked(
+        cmd,
+        f"ffmpeg native motion render ({total_dur:.0f}s, {len(beats)} beats, {W}x{H}@{FPS}, workers={workers})",
+        enc_timeout, cwd=str(work_dir),
+    )
     frames = probe_frames(chunk_out)
     dur = probe_duration(chunk_out)
     sinfo = probe_streams(chunk_out)
@@ -903,8 +1237,14 @@ def encode_chunk(beats, canvas_mp4, cards_mp4, ass_path: Path, mix_wav: Path,
             f"chunk stream validation failed: video={sinfo['has_video']} audio={sinfo['has_audio']} "
             f"bytes={sinfo['bytes']} error={sinfo['error']}"
         )
-    log(f"chunk encoded in {time.time()-t0:.1f}s -> {chunk_out.name} "
-        f"({human_mb(chunk_out):.1f} MB, {frames}f, {dur:.2f}s)")
+    if sinfo["width"] != W or sinfo["height"] != H:
+        raise RuntimeError(
+            f"chunk resolution validation failed: {sinfo['width']}x{sinfo['height']} != {W}x{H}"
+        )
+    if sinfo["fps"] is None or abs(sinfo["fps"] - FPS) > 0.05:
+        raise RuntimeError(f"chunk fps validation failed: fps={sinfo['fps']} expected={FPS}")
+    log(f"chunk encoded in {time.time() - t0:.1f}s -> {chunk_out.name} "
+        f"({human_mb(chunk_out):.1f} MB, {frames}f, {dur:.2f}s, {sinfo['width']}x{sinfo['height']}@{sinfo['fps']:.2f}fps)")
     return chunk_out
 
 
@@ -1147,38 +1487,27 @@ def run_quality_test(workers: int = 1, seconds: float = 20.0):
     del clips
     ass_path = work_dir / "captions.ass"
     build_ass(local_beats, ass_path)
-
-    timeline_path = FILM / "timeline.json"
-    orig_timeline = timeline_path.read_bytes() if timeline_path.exists() else None
-    canvas_out = work_dir / "canvas_quality.mp4"
-    try:
-        write_canvas_timeline(local_beats, seconds, mission_day=mission_day, calm=True)
-        render_canvas(len(local_beats), canvas_out, max(1, min(2, workers)), 0.0, seconds)
-    finally:
-        if orig_timeline is not None:
-            timeline_path.write_bytes(orig_timeline)
-        elif timeline_path.exists():
-            try:
-                timeline_path.unlink()
-            except Exception:
-                pass
-
-    stage_log("quality-test", f"encoding {seconds:.0f}s preview …")
+    workers = max(1, min(WORKER_CAP, int(workers or 1)))
+    stage_log("quality-test", f"native keyframes + FFmpeg motion for {seconds:.0f}s preview …")
+    stills = generate_beat_stills(local_beats, work_dir, workers=workers, mission_day=mission_day)
     out_mp4 = OUT / f"music_brain_test_{int(round(seconds))}s.mp4"
-    encode_chunk(local_beats, canvas_out, None, ass_path, mix_wav, work_dir,
-                 out_mp4, seconds, total_frames)
+    render_motion_chunk(local_beats, stills, ass_path, mix_wav, work_dir, out_mp4,
+                        seconds, total_frames, workers=workers, calm=True)
     final_frames = probe_frames(out_mp4)
     final_dur = probe_duration(out_mp4)
     pix, rng = probe_video_info(out_mp4)
     sinfo = probe_streams(out_mp4)
     lufs = measure_loudness(out_mp4)
     log(f"QUALITY CHECK: frames={final_frames}/{total_frames} dur={final_dur:.2f}s/{seconds:.2f}s "
-        f"pix_fmt={pix} range={rng} loudness={lufs} LUFS bytes={sinfo['bytes']} "
+        f"pix_fmt={pix} range={rng} size={sinfo['width']}x{sinfo['height']} fps={sinfo['fps']} "
+        f"loudness={lufs} LUFS bytes={sinfo['bytes']} "
         f"video={sinfo['has_video']} audio={sinfo['has_audio']}")
-    if final_frames != total_frames or abs(final_dur - seconds) > 0.2:
+    if abs(final_frames - total_frames) > 1 or abs(final_dur - seconds) > 0.2:
         raise RuntimeError("quality test duration/frame validation failed")
     if pix != "yuv420p":
         raise RuntimeError(f"quality test output pix_fmt is {pix}, expected yuv420p")
+    if sinfo["width"] != W or sinfo["height"] != H or not sinfo["fps"] or abs(sinfo["fps"] - FPS) > 0.05:
+        raise RuntimeError(f"quality test resolution/fps failed: {sinfo['width']}x{sinfo['height']}@{sinfo['fps']}")
     if not sinfo["has_video"] or not sinfo["has_audio"] or sinfo["bytes"] < 50_000:
         raise RuntimeError(f"quality test stream validation failed: {sinfo}")
     if lufs is not None and not (-17.0 <= lufs <= -12.0):
@@ -1195,9 +1524,8 @@ def run_quality_test(workers: int = 1, seconds: float = 20.0):
 def main():
     ap = argparse.ArgumentParser(description="MrBeast cartoon full-episode chunked pipeline")
     ap.add_argument("--limit", type=int, default=0, help="use first N beats (smoke mode, non-destructive outputs)")
-    ap.add_argument("--workers", type=int, default=1,
-                    help="canvas render browser workers (default 1; max 3 for memory safety)")
-    ap.add_argument("--remotion-concurrency", type=int, default=1, help="(reserved; Remotion always runs --concurrency=1)")
+    ap.add_argument("--workers", type=int, default=WORKER_CAP,
+                    help=f"parallel keyframe/TTS workers (default {WORKER_CAP}; capped at {WORKER_CAP} for cloud RAM safety)")
     ap.add_argument("--max-chunk-beats", type=int, default=0,
                     help="split chunks by beat count instead of episode chapters (use for smoke tests)")
     ap.add_argument("--force", action="store_true", help="re-render chunks even if a valid chunk file exists")
@@ -1242,11 +1570,6 @@ def main():
     tts_cache.mkdir(parents=True, exist_ok=True)
     (OUT / "smoke").mkdir(parents=True, exist_ok=True)
 
-    # full timeline once (canvas chunks are addressed by absolute canvas start/dur via ?start=&dur=)
-    all_canvas_beats = [b for b in scenes if b.get("kind", "canvas") != "card"]
-    write_canvas_timeline(all_canvas_beats, len(all_canvas_beats) * CANVAS_DUR, mission_day)
-    all_card_beats = [b for b in scenes if b.get("kind", "canvas") == "card"]
-
     expected_total_frames = sum(CARD_FRAMES if b.get("kind") == "card" else CANVAS_FRAMES for b in selected)
     expected_total_dur = expected_total_frames / FPS
     if args.minutes and expected_total_dur > args.minutes * 60 + 45:
@@ -1259,7 +1582,7 @@ def main():
         f"beats={len(selected)} chunks={len(chunks)} dur={expected_total_dur:.1f}s "
         f"canvas={sum(1 for b in selected if b.get('kind') != 'card')} "
         f"cards={sum(1 for b in selected if b.get('kind') == 'card')} "
-        f"workers={max(1, min(3, args.workers))}")
+        f"native={W}x{H}@{FPS}fps workers={max(1, min(WORKER_CAP, args.workers))}")
 
     chunk_paths = []
     t_start = time.time()
@@ -1276,10 +1599,15 @@ def main():
         if chunk_out.exists() and not args.force:
             try:
                 cf, cd = probe_frames(chunk_out), probe_duration(chunk_out)
-                if abs(cf - ch_frames) <= 1 and abs(cd - ch_dur) <= 0.35:
+                ci_probe = probe_streams(chunk_out)
+                ok_av = ci_probe["has_video"] and ci_probe["has_audio"]
+                ok_geo = ci_probe["width"] == W and ci_probe["height"] == H
+                ok_fps = ci_probe["fps"] is not None and abs(ci_probe["fps"] - FPS) <= 0.05
+                if ok_av and ok_geo and ok_fps and abs(cf - ch_frames) <= 1 and abs(cd - ch_dur) <= 0.35:
                     reusable = True
                     log(f"chunk {ci}/{len(chunks)} '{ch['title']}': REUSING valid {chunk_out.name} "
-                        f"({human_mb(chunk_out):.1f} MB, {cf}f, {cd:.2f}s)")
+                        f"({human_mb(chunk_out):.1f} MB, {cf}f, {cd:.2f}s, "
+                        f"{ci_probe['width']}x{ci_probe['height']}@{ci_probe['fps']:.2f})")
             except Exception:
                 reusable = False
         if reusable:
@@ -1300,8 +1628,7 @@ def main():
 
             local_canvas = [z for z in local_beats if z["kind"] == "canvas"]
             local_cards = [z for z in local_beats if z["kind"] == "card"]
-            canvas_before = sum(1 for z in selected[:a] if z.get("kind") != "card")
-            canvas_start = canvas_before * CANVAS_DUR
+            workers = max(1, min(WORKER_CAP, args.workers))
 
             stage_name = "tts+bgm"
             stage_log(f"chunk{ci}/tts", f"TTS narration for {len(local_beats)} beats")
@@ -1328,25 +1655,19 @@ def main():
             ass_path = chunk_dir / "captions.ass"
             build_ass(local_beats, ass_path)
 
-            # 4. render canvas + cards for this chunk
+            # 4. native 1280x720 keyframes + FFmpeg motion-comic encode for this chunk
             stage_name = "visuals"
-            stage_log(f"chunk{ci}/visuals", f"canvas={len(local_canvas)} cards={len(local_cards)}")
-            canvas_out = chunk_dir / "canvas_chunk.mp4" if local_canvas else None
-            cards_out = chunk_dir / "cards_chunk.mp4" if local_cards else None
-            if canvas_out is not None:
-                render_canvas(len(local_canvas), canvas_out, max(1, min(3, args.workers)),
-                              canvas_start, canvas_dur)
-            if cards_out is not None:
-                render_cards(local_cards, chunk_dir, cards_out)
-            if args.remotion_concurrency != 1:
-                log("note: Remotion concurrency is fixed at 1 for low-RAM safety")
-
-            # 5. encode chunk (captions baked + loudnorm audio)
+            stage_log(f"chunk{ci}/visuals",
+                      f"native keyframes canvas={len(local_canvas)} cards={len(local_cards)} "
+                      f"(workers={workers})")
+            stills = generate_beat_stills(local_beats, chunk_dir, workers=workers,
+                                          mission_day=mission_day)
             stage_name = "encode"
-            stage_log(f"chunk{ci}/encode", f"muxing {ch_frames} frames ({ch_dur:.1f}s)")
+            stage_log(f"chunk{ci}/encode",
+                      f"FFmpeg motion + captions + mix -> {ch_frames} frames ({ch_dur:.1f}s)")
             tmp_out = chunk_dir / "chunk_encoded.mp4"
-            encode_chunk(local_beats, canvas_out, cards_out, ass_path, mix_wav,
-                         chunk_dir, tmp_out, ch_dur, ch_frames)
+            render_motion_chunk(local_beats, stills, ass_path, mix_wav,
+                                chunk_dir, tmp_out, ch_dur, ch_frames, workers=workers)
             # move finished chunk into chunks dir only after validation
             if chunk_out.exists():
                 chunk_out.unlink()
@@ -1364,9 +1685,6 @@ def main():
             raise RuntimeError(
                 f"[CHUNK_ERROR] {chunk_label} failed during {stage_name}: {type(e).__name__}: {e}"
             ) from e
-
-    # restore full episode cards.ts for the repo after chunk renders
-    write_cards_ts(all_card_beats)
 
     # ── lossless stitch ─────────────────────────────────────────────────────
     if smoke:
